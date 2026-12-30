@@ -3759,13 +3759,179 @@
     });
   }
 
-  /* Full weekly agent-level roster generator (exact 8-step order per spec).
-   * Consistent Agent IDs across week, strictly respects supplied HC & max work days W. */
+  var DAY_SEC = 86400;
+
+  /* Whole-day number of an ISO date (null when not ISO) */
+  function dayOrdinal(dateStr) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
+    return m ? Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000) : null;
+  }
+
+  /* Eligible shift start times in seconds, or null when the option is off or the list is empty */
+  function eligibleStartSecs(settings) {
+    if (!settings.useEligibleStarts || !Array.isArray(settings.eligibleStarts)) return null;
+    var seen = {}, out = [];
+    settings.eligibleStarts.forEach(function (v) {
+      var m = /^(\d{1,2}):(\d{2})$/.exec(String(v));
+      if (!m || +m[1] > 23 || +m[2] > 59) return;
+      var sec = +m[1] * 3600 + +m[2] * 60;
+      if (!seen[sec]) { seen[sec] = true; out.push(sec); }
+    });
+    return out.length > 0 ? out.sort(function (a, b) { return a - b; }) : null;
+  }
+
+  function shiftDurationSec(settings) {
+    var h = Math.max(1, Number(settings.productiveHours != null ? settings.productiveHours : 7.5));
+    return Math.max(1800, Math.round(h * 3600 / 1800) * 1800);
+  }
+
+  /* Express the part of yesterday's overnight shifts that falls on today in today's clock */
+  function carryInFrom(prevAgents) {
+    return (prevAgents || []).filter(function (a) { return a.endSec > DAY_SEC; }).map(function (a) {
+      return {
+        id: a.id, startSec: a.startSec - DAY_SEC, endSec: a.endSec - DAY_SEC, carryIn: true,
+        breaks: a.breaks.map(function (b) { return { type: b.type, start: b.start - DAY_SEC, end: b.end - DAY_SEC }; })
+      };
+    });
+  }
+
+  /* Agents physically present on one calendar day: own shifts plus carry-in, clipped to opening hours.
+   * An agent finishing a night shift and starting another that evening becomes one agent with two spans. */
+  function agentsOnDay(rDay, openSec, closeSec) {
+    var carry = rDay.carryIn || [];
+    if (carry.length === 0 && !rDay.agents.some(function (a) { return a.endSec > closeSec; })) return rDay.agents;
+    var byId = {}, out = [];
+    carry.concat(rDay.agents).forEach(function (a) {
+      var s0 = Math.max(openSec, a.startSec), e0 = Math.min(closeSec, a.endSec);
+      if (e0 <= s0) return;
+      var brks = [];
+      a.breaks.forEach(function (b) {
+        var bs = Math.max(s0, b.start), be = Math.min(e0, b.end);
+        if (be > bs) brks.push({ type: b.type, start: bs, end: be });
+      });
+      var cur = byId[a.id];
+      if (!cur) {
+        cur = byId[a.id] = { id: a.id, startSec: s0, endSec: e0, spans: [], breaks: [] };
+        out.push(cur);
+      }
+      cur.spans.push({ start: s0, end: e0 });
+      cur.breaks = cur.breaks.concat(brks);
+      cur.startSec = Math.min(cur.startSec, s0);
+      cur.endSec = Math.max(cur.endSec, e0);
+    });
+    return out;
+  }
+
+  /* Re-match agents to the chosen start times so that nobody starts before earliest[i] (rest rule).
+   * Keeps valid preferred matches, then uses augmenting paths. An agent who fits no chosen slot moves to the
+   * eligible start that covers most uncovered demand; returns null for an agent with no legal start. */
+  function matchStartsWithRest(recs, optStarts, starts, earliest, dur, netReq, openSec, ivSec) {
+    var free = {}, types = [], n = recs.length, cur = new Array(n), i;
+    optStarts.forEach(function (st) { if (free[st] == null) { free[st] = 0; types.push(st); } free[st]++; });
+    var pending = [];
+    for (i = 0; i < n; i++) {
+      if (recs[i].startSec >= earliest[i] - 1e-6 && free[recs[i].startSec] > 0) { cur[i] = recs[i].startSec; free[cur[i]]--; }
+      else { cur[i] = null; pending.push(i); }
+    }
+    pending.sort(function (a, b) { return earliest[b] - earliest[a] || a - b; });
+    var stuck = [];
+    pending.forEach(function (p) {
+      var from = {}, queue = [], goal = null;
+      function reach(agentIdx) {
+        for (var t = 0; t < types.length && goal === null; t++) {
+          if (from[types[t]] != null || types[t] < earliest[agentIdx] - 1e-6) continue;
+          from[types[t]] = agentIdx;
+          if (free[types[t]] > 0) goal = types[t];
+          else queue.push(types[t]);
+        }
+      }
+      reach(p);
+      while (goal === null && queue.length > 0) {
+        var st = queue.shift();
+        for (var j = 0; j < n && goal === null; j++) if (cur[j] === st) reach(j);
+      }
+      if (goal === null) { stuck.push(p); return; }
+      free[goal]--;
+      var at = goal;
+      while (true) {
+        var mover = from[at], old = cur[mover];
+        cur[mover] = at;
+        if (mover === p) break;
+        at = old;
+      }
+    });
+    if (stuck.length > 0) {
+      var cov = netReq.map(function () { return 0; });
+      var add = function (st) {
+        for (var k = Math.max(0, Math.floor((st - openSec) / ivSec)); k < cov.length && openSec + k * ivSec < st + dur - 1e-6; k++) cov[k]++;
+      };
+      cur.forEach(function (st) { if (st != null) add(st); });
+      stuck.forEach(function (p) {
+        var best = null, bestGain = -1;
+        starts.forEach(function (st) {
+          if (st < earliest[p] - 1e-6) return;
+          var gain = 0;
+          for (var k = Math.max(0, Math.floor((st - openSec) / ivSec)); k < cov.length && openSec + k * ivSec < st + dur - 1e-6; k++) gain += Math.min(1, Math.max(0, netReq[k] - cov[k]));
+          if (gain > bestGain + 1e-9) { bestGain = gain; best = st; }
+        });
+        cur[p] = best;
+        if (best != null) add(best);
+      });
+    }
+    return cur;
+  }
+
+  /* Weekly roster entry point. When eligible start times allow overnight shifts, the first uploaded night would
+   * otherwise have nobody carried over, so one simulated day is rostered before the data and then removed. */
   function generateWeeklyRoster(dayModels, settings, perturbation) {
+    var cfg = eligibleStartSecs(settings);
+    var first = dayModels[0];
+    var ord = first ? dayOrdinal(first.date) : null;
+    var overnight = cfg && ord !== null && first.openSec === 0 && first.closeSec >= DAY_SEC &&
+      cfg[cfg.length - 1] + shiftDurationSec(settings) > DAY_SEC;
+    var preDate = overnight ? new Date((ord - 1) * 86400000).toISOString().slice(0, 10) : null;
+    if (!overnight || isClosedDate(preDate, settings)) return generateRosterCore(dayModels, settings, perturbation);
+
+    var pre = Object.assign({}, first, { date: preDate, offOverride: null, isPre: true });
+    var r = generateRosterCore([pre].concat(dayModels), settings, perturbation);
+    r.days.shift();
+    r.agentPool.forEach(function (a) {
+      delete a.shiftsByDay[preDate];
+      a.workDays = a.workDays.filter(function (x) { return x !== preDate; });
+      a.offDays = a.offDays.filter(function (x) { return x !== preDate; });
+    });
+    r.warnings = r.warnings.filter(function (w) { return w.indexOf(preDate) !== 0; });
+    r.hcAmbiguousDays = r.hcAmbiguousDays.filter(function (h) { return h.date !== preDate; });
+    r.hcAmbiguousDays.forEach(function (h) { h.dayIdx--; });
+    // Drop a calendar week that only held the simulated day, then renumber
+    var label = {}, kept = r.weeks.filter(function (w) { return w.uploadedDays > 0; });
+    kept.forEach(function (w, i) { label[w.weekStart] = i; w.weekIdx = i; w.weekLabel = 'W' + (i + 1); });
+    r.weeks = kept;
+    r.weekCount = kept.length;
+    r.maxWorkDays = kept.reduce(function (n, w) { return n + Math.min(w.maxWorkDays, w.uploadedDays); }, 0);
+    r.weeklyAgentCompliance = r.weeklyAgentCompliance.filter(function (c) { return label[c.weekStart] != null; });
+    r.weeklyAgentCompliance.forEach(function (c) { c.weekIdx = label[c.weekStart]; c.weekLabel = 'W' + (c.weekIdx + 1); });
+    var ok = r.weeklyAgentCompliance.filter(function (c) { return c.compliant; }).length;
+    var blk = r.weeklyAgentCompliance.filter(function (c) { return c.blocked; }).length;
+    var tot = r.weeklyAgentCompliance.length;
+    r.weeklyComplianceSummary = { totalAgentWeeks: tot, compliantAgentWeeks: ok, blockedAgentWeeks: blk, nonCompliantAgentWeeks: tot - ok - blk, allCompliant: tot > 0 && ok === tot };
+    r.shortfallTotal = r.days.reduce(function (n, d) { return n + d.shortfallIntervals; }, 0);
+    return r;
+  }
+
+  /* Full weekly agent-level roster generator (exact 8-step order per spec).
+   * Consistent Agent IDs across week, strictly respects supplied HC, max work days W,
+   * minimum rest between shifts and maximum consecutive working days. */
+  function generateRosterCore(dayModels, settings, perturbation) {
     var K = root.WFM_KERNEL;
     var ivSec = settings.intervalSec > 0 ? settings.intervalSec : 1800;
     var nDays = dayModels.length;
     var offDays = Math.max(0, Math.min(6, Math.floor(settings.weeklyOffDays != null ? settings.weeklyOffDays : 2)));
+    // Roster rules: 0 / missing = rule not applied
+    var minRestSec = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
+    var maxStreak = Math.max(0, Math.floor(Number(settings.maxConsecutiveDays) || 0));
+    // Longest working week that can be sustained under the consecutive-day rule
+    var workCap = Math.min(7 - offDays, maxStreak > 0 ? Math.max(1, Math.floor(7 * maxStreak / (maxStreak + 1))) : 7);
 
     function parseISODateUTC(s) {
       var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '').trim());
@@ -3852,7 +4018,7 @@
             }
           }
           if (openSlotCnt === 0) openSlotCnt = 7;
-          var wMaxCalc = Math.max(1, Math.min(7 - offDays, openSlotCnt));
+          var wMaxCalc = Math.max(1, Math.min(workCap, openSlotCnt));
           var wObj = {
             weekIdx: wgOrder.length,
             weekLabel: 'W' + (wgOrder.length + 1),
@@ -3902,7 +4068,7 @@
           simPostCount: 0,
           simGapCount: 0,
           hasPadding: false,
-          maxWorkDays: Math.max(1, Math.min(7 - offDays, openInC))
+          maxWorkDays: Math.max(1, Math.min(workCap, openInC))
         });
       }
     }
@@ -3911,11 +4077,10 @@
     var useLegacySingleWeek = allDatesISO ? (weekGroups.length === 1 && !anyPadding) : (weekGroups.length <= 1);
     var weeklyMaxWorkDays = weekGroups.length > 0
       ? weekGroups.reduce(function (m, w) { return Math.max(m, w.maxWorkDays); }, 0)
-      : Math.max(1, 7 - offDays);
+      : Math.max(1, workCap);
     var maxWorkDays = weekGroups.length > 0
       ? weekGroups.reduce(function (s, w) { return s + Math.min(w.maxWorkDays, w.uploadedDays.length); }, 0)
-      : Math.max(1, Math.min(7 - offDays, openDaysCount));
-    var prodHours = Math.max(1, Number(settings.productiveHours != null ? settings.productiveHours : 7.5));
+      : Math.max(1, Math.min(workCap, openDaysCount));
     var rules;
     var totalBreakMin = 0;
     if (Array.isArray(settings.breaks)) {
@@ -3932,9 +4097,7 @@
       totalBreakMin = rules.shortBreak1Min + rules.lunchMin + rules.shortBreak2Min;
     }
     var totalBreakSec = totalBreakMin * 60;
-    var shiftSpanHours = prodHours;
-    var shiftDurSec = Math.round(shiftSpanHours * 3600 / 1800) * 1800; // snap to 30m grid
-    if (shiftDurSec < 1800) shiftDurSec = 1800;
+    var shiftDurSec = shiftDurationSec(settings); // snapped to 30m grid
 
     var pert = perturbation || { seed: 0, startBias: 0, offRotate: 0, breakShuffle: false };
     var pRng = root.WFM_DES ? root.WFM_DES.mulberry32((pert.seed || 1) >>> 0) : function () { return 0.5; };
@@ -3943,6 +4106,12 @@
     // Step 1 & Step 2: Per-interval required on-floor r, and daily minimum shifts S*(d). HC plays NO part here.
     var dayMeta = [];
     var dailyReqS = [];
+    var startCfg = eligibleStartSecs(settings);
+    var ords = dayModels.map(function (dm, i) { var o = dayOrdinal(dm.date); return o === null ? i : o; });
+    var idxByOrd = {};
+    ords.forEach(function (o, i) { idxByOrd[o] = i; });
+    var noStartDays = [];
+    var uncoveredHours = '';
     for (var dIdx0 = 0; dIdx0 < nDays; dIdx0++) {
       var dm0 = dayModels[dIdx0];
       var openSec0 = dm0.openSec;
@@ -3953,9 +4122,17 @@
       if (shiftDurSec > winDur0) {
         warnings.push(dm0.date + ': shift length (' + (shiftDurSec / 3600).toFixed(1) + 'h) exceeds operating window (' + (winDur0 / 3600).toFixed(1) + 'h); clamped to operating hours.');
       }
+      var nextIdx0 = idxByOrd[ords[dIdx0] + 1] != null ? idxByOrd[ords[dIdx0] + 1] : -1;
+      // A shift may run past midnight only when service continues at 00:00 the next day
+      var canSpill0 = Boolean(startCfg) && allDatesISO && closeSec0 >= DAY_SEC && (nextIdx0 >= 0 ? dayModels[nextIdx0].openSec === 0 : openSec0 === 0);
       var starts0 = [];
-      for (var s0 = openSec0; s0 + effShiftDur0 <= closeSec0 + 1e-6; s0 += ivSec) starts0.push(s0);
-      if (starts0.length === 0) starts0.push(openSec0);
+      if (startCfg) {
+        starts0 = startCfg.filter(function (st) { return st >= openSec0 && st < closeSec0 && (canSpill0 || st + effShiftDur0 <= closeSec0 + 1e-6); });
+        if (starts0.length === 0) noStartDays.push(dm0.date);
+      } else {
+        for (var s0 = openSec0; s0 + effShiftDur0 <= closeSec0 + 1e-6; s0 += ivSec) starts0.push(s0);
+        if (starts0.length === 0) starts0.push(openSec0);
+      }
 
       var reqCurve0 = dm0.intervals.map(function (iv) {
         var reqEff = iv.reqEffInbound != null ? iv.reqEffInbound : 0;
@@ -3968,9 +4145,63 @@
         if (denom <= 1e-9) return 0;
         return Math.ceil((reqEff + obE) / denom - 1e-9);
       });
-      var sStar = solveMinDailyShifts(reqCurve0, starts0, effShiftDur0, openSec0, ivSec, nIv0, rules, totalBreakSec);
+      var spillIv0 = canSpill0 && starts0.length > 0 ? Math.max(0, Math.ceil((starts0[starts0.length - 1] + effShiftDur0 - closeSec0) / ivSec)) : 0;
+      dayMeta.push({ dm: dm0, openSec: openSec0, closeSec: closeSec0, nIv: nIv0, nIvE: nIv0 + spillIv0, effShiftDur: effShiftDur0, starts: starts0, reqCurve: reqCurve0, nextIdx: nextIdx0, prevIdx: idxByOrd[ords[dIdx0] - 1] != null ? idxByOrd[ords[dIdx0] - 1] : -1, reqS: 0 });
+    }
+    if (noStartDays.length > 0) {
+      warnings.push('No eligible start time fits the opening hours on ' + noStartDays.length + ' day(s) (' + noStartDays.slice(0, 3).join(', ') + (noStartDays.length > 3 ? ', ...' : '') + '): nobody can be scheduled there.');
+    }
+
+    // Half-hours with demand that no eligible shift (today's, or last night's running over) can reach
+    if (startCfg) {
+      var gapSeen = {}, gapList = [];
+      dayMeta.forEach(function (m) {
+        var prev = m.prevIdx >= 0 ? dayMeta[m.prevIdx] : (m.dm.isPre || m.openSec !== 0 ? null : m);
+        m.reqCurve.forEach(function (q, i) {
+          var t = m.openSec + i * ivSec;
+          if (q <= 0 || gapSeen[t]) return;
+          var ok = m.starts.some(function (st) { return st <= t && t < st + m.effShiftDur; }) ||
+            Boolean(prev && prev.nIvE > prev.nIv && prev.starts.some(function (st) { return t + DAY_SEC < st + prev.effShiftDur; }));
+          if (!ok && !m.dm.isPre) { gapSeen[t] = true; gapList.push(t); }
+        });
+      });
+      if (gapList.length > 0) {
+        var hhmm = function (t) { return String(Math.floor(t / 3600)).padStart(2, '0') + ':' + String(Math.floor(t % 3600 / 60)).padStart(2, '0'); };
+        gapList.sort(function (a, b) { return a - b; });
+        var parts = [], g0 = gapList[0], g1 = g0;
+        gapList.slice(1).concat([Infinity]).forEach(function (t) {
+          if (t === g1 + ivSec) { g1 = t; return; }
+          parts.push(hhmm(g0) + '-' + hhmm(g1 + ivSec)); g0 = g1 = t;
+        });
+        uncoveredHours = parts.join(', ');
+        warnings.push('No eligible start time covers ' + uncoveredHours + '. Add a start time or lengthen the shift.');
+      }
+    }
+
+    /* Demand a day's own shifts must cover: its curve minus staff carried over from last night, plus the hours
+     * after midnight that no start time on the next day can reach. */
+    function netRequirement(meta, carryIn) {
+      var cov = coverageFromAgents(carryIn, meta.nIv, meta.openSec, ivSec);
+      var net = meta.reqCurve.map(function (q, i) { return Math.max(0, q - (cov.scheduledHC[i] - cov.breakAgents[i])); });
+      var src = meta.nextIdx >= 0 ? dayMeta[meta.nextIdx] : meta; // after the last day, assume a similar next day
+      for (var k = 0; k < meta.nIvE - meta.nIv; k++) {
+        var t = k * ivSec;
+        var ownReach = src.starts.some(function (st) { return st <= t && t < st + src.effShiftDur; });
+        net.push(ownReach ? 0 : (src.reqCurve[k] || 0));
+      }
+      return net;
+    }
+    var idealByDay = {};
+    for (var dz = 0; dz < nDays; dz++) {
+      var mz = dayMeta[dz];
+      var sStar = 0;
+      if (mz.starts.length > 0) {
+        var netZ = netRequirement(mz, carryInFrom(mz.prevIdx >= 0 ? idealByDay[mz.prevIdx] : null));
+        sStar = solveMinDailyShifts(netZ, mz.starts, mz.effShiftDur, mz.openSec, ivSec, mz.nIvE, rules, totalBreakSec);
+        if (mz.nIvE > mz.nIv) idealByDay[dz] = buildDaySchedule(sStar, netZ, mz.starts, mz.effShiftDur, mz.openSec, ivSec, mz.nIvE, rules, null, null, false, false).agents;
+      }
       dailyReqS.push(sStar);
-      dayMeta.push({ dm: dm0, openSec: openSec0, closeSec: closeSec0, nIv: nIv0, effShiftDur: effShiftDur0, starts: starts0, reqCurve: reqCurve0, reqS: sStar });
+      mz.reqS = sStar;
     }
 
     // Compute per-week average daily S* for simulated boundary slots (Mon-Sun)
@@ -4546,10 +4777,90 @@
       }
     }
 
+    // Enforce maximum consecutive working days across week boundaries: swap days with a colleague in the same
+    // week, else hand the day to someone with spare days, else leave it unfilled (never break the rule).
+    var streakDropped = 0, restDropped = 0;
+    if (maxStreak > 0 && rosterHC > 0) {
+      var works = [];
+      for (var wa = 0; wa < rosterHC; wa++) works.push(new Array(nDays).fill(false));
+      dayWorking.forEach(function (list, d) { (list || []).forEach(function (ag) { works[parseInt(ag.id.slice(1), 10) - 1][d] = true; }); });
+      var weekOfDay = new Array(nDays);
+      weekSlotSchedules.forEach(function (w, wi) { w.wg.uploadedDays.forEach(function (d) { weekOfDay[d] = wi; }); });
+      // Length of the run through day d if the agent works d and is off on day skip
+      var runThrough = function (a, d, skip) {
+        var n = 1, x;
+        for (x = idxByOrd[ords[d] - 1]; x != null && x !== skip && works[a][x]; x = idxByOrd[ords[x] - 1]) n++;
+        for (x = idxByOrd[ords[d] + 1]; x != null && x !== skip && works[a][x]; x = idxByOrd[ords[x] + 1]) n++;
+        return n;
+      };
+      var weekLoad = function (a, wi) {
+        var w = weekSlotSchedules[wi], n = 0;
+        w.wg.slots.forEach(function (sl, k) {
+          if (sl.uploadedIdx >= 0 ? works[a][sl.uploadedIdx] : (w.slotWorkingMaps[k] && w.slotWorkingMaps[k][agentPool[a].id])) n++;
+        });
+        return n;
+      };
+      var relieve = function (a, cand) {
+        var ci, m, b;
+        for (ci = 0; ci < cand.length; ci++) {
+          var k = cand[ci], wi = weekOfDay[k], mates = weekSlotSchedules[wi].wg.uploadedDays;
+          for (var mi = 0; mi < mates.length; mi++) {
+            m = mates[mi];
+            if (works[a][m] || dayBlocked[m] || a >= dayPoolHC[m] || runThrough(a, m, k) > maxStreak) continue;
+            for (b = 0; b < Math.min(rosterHC, dayPoolHC[k]); b++) {
+              if (b === a || works[b][k] || !works[b][m] || runThrough(b, k, m) > maxStreak) continue;
+              works[a][k] = false; works[a][m] = true; works[b][k] = true; works[b][m] = false;
+              return true;
+            }
+          }
+        }
+        for (ci = 0; ci < cand.length; ci++) {
+          var k2 = cand[ci], w2 = weekOfDay[k2];
+          for (b = 0; b < Math.min(rosterHC, dayPoolHC[k2]); b++) {
+            if (b === a || works[b][k2] || runThrough(b, k2, -1) > maxStreak || weekLoad(b, w2) >= weekSlotSchedules[w2].wg.maxWorkDays) continue;
+            works[a][k2] = false; works[b][k2] = true;
+            return true;
+          }
+        }
+        return false;
+      };
+      var byOrd = ords.map(function (_, i) { return i; }).sort(function (x, y) { return ords[x] - ords[y]; });
+      for (var sa = 0; sa < rosterHC; sa++) {
+        var run = [];
+        for (var sp = 0; sp < byOrd.length; sp++) {
+          var sd0 = byOrd[sp];
+          if (!works[sa][sd0]) { run = []; continue; }
+          if (run.length > 0 && ords[run[run.length - 1]] !== ords[sd0] - 1) run = [];
+          run.push(sd0);
+          if (run.length > maxStreak) {
+            if (!relieve(sa, run.slice(1).reverse())) { works[sa][sd0] = false; streakDropped++; }
+            run = []; sp = -1; // rescan this agent
+          }
+        }
+      }
+      for (var wd2 = 0; wd2 < nDays; wd2++) {
+        if (!dayWorking[wd2]) continue;
+        dayWorking[wd2] = agentPool.filter(function (_, ai2) { return works[ai2][wd2]; });
+        scheduled[wd2] = dayWorking[wd2].length;
+      }
+      if (streakDropped > 0) warnings.push(streakDropped + ' agent-day(s) left unfilled to respect the maximum of ' + maxStreak + ' consecutive working days.');
+    }
+
     // Solve shifts on highest-demand day first so preferredStartSec anchors the peak shape
     var solveOrder = [];
     for (var so = 0; so < nDays; so++) solveOrder.push(so);
     solveOrder.sort(function (a, b) { return dailyReqS[b] - dailyReqS[a] || a - b; });
+    var chronological = minRestSec > 0 || Boolean(startCfg);
+    var lastEndAbs = {};
+    if (chronological && nDays > 0) {
+      // Rest and carry-over depend on the previous day: take preferred starts from the peak day, then go day by day
+      var pk = dayMeta[solveOrder[0]], pkCap = dayWorking[solveOrder[0]] || [];
+      if (pk.starts.length > 0 && pkCap.length > 0) {
+        var pkNet = netRequirement(pk, []);
+        assignStartTimesToAgents(pkCap, optimizeShiftStarts(pkCap.length, pkNet, pk.starts, pk.effShiftDur, pk.openSec, ivSec, pk.nIvE, rules, pert, pRng, null), pk.effShiftDur);
+      }
+      solveOrder.sort(function (a, b) { return ords[a] - ords[b]; });
+    }
 
     var daysOut = new Array(nDays);
     var dayWarnings = [];
@@ -4562,7 +4873,10 @@
       var effShiftDur = meta.effShiftDur;
       var reqCurve = meta.reqCurve;
       var isDayBlocked = Boolean(dayBlocked[dIdx]);
-      var capWorking = isDayBlocked ? [] : (dayWorking[dIdx] || []);
+      var capWorking = isDayBlocked || meta.starts.length === 0 ? [] : (dayWorking[dIdx] || []);
+      var carryIn = carryInFrom(startCfg && meta.prevIdx >= 0 && daysOut[meta.prevIdx] ? daysOut[meta.prevIdx].agents : null);
+      var netReq = startCfg ? netRequirement(meta, carryIn) : reqCurve;
+      var nIvE = meta.nIvE;
 
       var dayAgents = [];
       if (!isDayBlocked) {
@@ -4572,8 +4886,21 @@
           var ps = capWorking[pc].preferredStartSec;
           if (ps != null) { prefStartCounts[ps] = (prefStartCounts[ps] || 0) + 1; hasPref = true; }
         }
-        var optStarts = optimizeShiftStarts(capWorking.length, reqCurve, meta.starts, effShiftDur, openSec, ivSec, nIv, rules, pert, pRng, hasPref ? prefStartCounts : null);
+        var optStarts = optimizeShiftStarts(capWorking.length, netReq, meta.starts, effShiftDur, openSec, ivSec, nIvE, rules, pert, pRng, hasPref ? prefStartCounts : null);
         dayAgents = assignStartTimesToAgents(capWorking, optStarts, effShiftDur);
+        if (minRestSec > 0 && dayAgents.length > 0) {
+          var dayAbs = ords[dIdx] * DAY_SEC;
+          var earliest = dayAgents.map(function (a) { return lastEndAbs[a.id] != null ? lastEndAbs[a.id] + minRestSec - dayAbs : -Infinity; });
+          var legal = matchStartsWithRest(dayAgents, optStarts, meta.starts, earliest, effShiftDur, netReq, openSec, ivSec);
+          dayAgents = dayAgents.filter(function (a, i) {
+            if (legal[i] == null) { restDropped++; return false; }
+            a.startSec = legal[i];
+            a.endSec = legal[i] + effShiftDur;
+            a.spans = [{ start: a.startSec, end: a.endSec }];
+            return true;
+          });
+        }
+        dayAgents.forEach(function (a) { lastEndAbs[a.id] = ords[dIdx] * DAY_SEC + a.endSec; });
         for (var da = 0; da < dayAgents.length; da++) {
           var rec = dayAgents[da];
           var poolAg = agentPool[parseInt(rec.id.slice(1), 10) - 1];
@@ -4581,23 +4908,23 @@
         }
 
         // Allocate breaks strictly inside shifts minimizing coverage deficit
-        var covArr = new Array(nIv);
-        for (var cv = 0; cv < nIv; cv++) covArr[cv] = 0;
+        var covArr = new Array(nIvE);
+        for (var cv = 0; cv < nIvE; cv++) covArr[cv] = 0;
         for (var agi = 0; agi < dayAgents.length; agi++) {
           var sI = Math.max(0, Math.floor((dayAgents[agi].startSec - openSec) / ivSec));
-          var eI = Math.min(nIv - 1, Math.floor((dayAgents[agi].endSec - 1e-6 - openSec) / ivSec));
+          var eI = Math.min(nIvE - 1, Math.floor((dayAgents[agi].endSec - 1e-6 - openSec) / ivSec));
           for (var kk = sI; kk <= eI; kk++) covArr[kk] += 1;
         }
         var breakOrder = dayAgents.slice();
         if (pert.breakShuffle) breakOrder.sort(function () { return pRng() - 0.5; });
         for (var bi = 0; bi < breakOrder.length; bi++) {
-          var bRes = allocateBreaksForAgent(breakOrder[bi], reqCurve, covArr, openSec, ivSec, rules, 1800);
+          var bRes = allocateBreaksForAgent(breakOrder[bi], netReq, covArr, openSec, ivSec, rules, 1800);
           breakOrder[bi].breaks = bRes.breaks;
           for (var bw = 0; bw < bRes.warnings.length; bw++) dayWarnings.push(dm.date + ' ' + bRes.warnings[bw]);
         }
       }
 
-      var cov = coverageFromAgents(dayAgents, nIv, openSec, ivSec);
+      var cov = coverageFromAgents(carryIn.length > 0 ? dayAgents.concat(carryIn) : dayAgents, nIv, openSec, ivSec);
       var shortfallCount = 0;
       for (var sf = 0; sf < nIv; sf++) {
         if ((cov.scheduledHC[sf] - cov.breakAgents[sf]) < reqCurve[sf] - 0.05) shortfallCount++;
@@ -4611,6 +4938,7 @@
         offCount: isDayBlocked ? 0 : Math.max(0, dayPoolHC[dIdx] - dayAgents.length),
         gapDaily: isDayBlocked ? null : (dayAgents.length - dailyReqS[dIdx]),
         agents: dayAgents,
+        carryIn: carryIn,
         scheduledHC: cov.scheduledHC,
         breakAgents: cov.breakAgents,
         reqCurve: reqCurve,
@@ -4620,6 +4948,29 @@
       };
     }
     warnings = warnings.concat(dayWarnings);
+    if (restDropped > 0) warnings.push(restDropped + ' agent-day(s) left unfilled because no start time gives ' + (minRestSec / 3600) + 'h rest after the previous shift.');
+
+    // Independent re-check of the finished roster against both rules
+    var ruleSummary = { minRestHours: minRestSec / 3600, maxConsecutiveDays: maxStreak, shortestRestHours: null, longestStreak: 0, restViolations: 0, streakViolations: 0, unfilledAgentDays: streakDropped + restDropped };
+    var chronoIdx = ords.map(function (_, i) { return i; }).sort(function (x, y) { return ords[x] - ords[y]; });
+    agentPool.forEach(function (ag) {
+      var prevEnd = null, prevOrd = null, streak = 0;
+      chronoIdx.forEach(function (di3) {
+        var sh = ag.shiftsByDay[dayModels[di3].date];
+        if (!sh) return;
+        streak = prevOrd === ords[di3] - 1 ? streak + 1 : 1;
+        if (streak > ruleSummary.longestStreak) ruleSummary.longestStreak = streak;
+        if (maxStreak > 0 && streak > maxStreak) ruleSummary.streakViolations++;
+        var startAbs = ords[di3] * DAY_SEC + sh.startSec;
+        if (prevEnd !== null) {
+          var rest = (startAbs - prevEnd) / 3600;
+          if (ruleSummary.shortestRestHours === null || rest < ruleSummary.shortestRestHours) ruleSummary.shortestRestHours = rest;
+          if (rest < minRestSec / 3600 - 1e-6) ruleSummary.restViolations++;
+        }
+        prevEnd = ords[di3] * DAY_SEC + sh.endSec;
+        prevOrd = ords[di3];
+      });
+    });
 
     // Recompute each agent's workDays & offDays strictly from actual shiftsByDay so roster & counts always agree 100%
     for (var syncI = 0; syncI < agentPool.length; syncI++) {
@@ -4644,6 +4995,7 @@
       var wMaps = wss.slotWorkingMaps;
       var wHasBlockedDay = wgM.uploadedDays.some(function (uIdx) { return dayBlocked[uIdx]; });
       var wCompliantAgents = 0;
+      var wPreCnt = wgM.uploadedDays.filter(function (uIdx) { return dayModels[uIdx].isPre; }).length;
       for (var agIdx = 0; agIdx < agentPool.length; agIdx++) {
         var agObj = agentPool[agIdx];
         var simPreOff = 0, simPreWork = 0, upOff = 0, upWork = 0, simPostOff = 0, simPostWork = 0;
@@ -4657,7 +5009,7 @@
             if (slC.uploadedIdx >= 0) isWorking = Boolean(agObj.shiftsByDay[slC.date]);
             else isWorking = Boolean(wMaps[skC] && wMaps[skC][agObj.id]);
           }
-          if (slC.uploadedIdx >= 0) {
+          if (slC.uploadedIdx >= 0 && !dayModels[slC.uploadedIdx].isPre) {
             if (isBlkSlot) {
               patternParts.push('BLK');
               detailParts.push(dName + ' ' + slC.date + ': BLOCKED');
@@ -4670,7 +5022,7 @@
               patternParts.push('O');
               detailParts.push(dName + ' ' + slC.date + ': Data OFF');
             }
-          } else if (slC.isSimPre) {
+          } else if (slC.isSimPre || slC.uploadedIdx >= 0) {
             if (isWorking) { simPreWork++; patternParts.push('sW'); detailParts.push(dName + ' ' + slC.date + ': Sim Pre WORK'); }
             else { simPreOff++; patternParts.push('sO'); detailParts.push(dName + ' ' + slC.date + ': Sim Pre OFF'); }
           } else {
@@ -4690,8 +5042,8 @@
           weekLabel: wgM.weekLabel,
           weekStart: wgM.weekStart,
           weekEnd: wgM.weekEnd,
-          uploadedDays: wgM.uploadedDays.length,
-          simPreDays: wgM.simPreCount,
+          uploadedDays: wgM.uploadedDays.length - wPreCnt,
+          simPreDays: wgM.simPreCount + wPreCnt,
           simPostDays: wgM.simPostCount + wgM.simGapCount,
           simPreOff: simPreOff,
           uploadedOff: upOff,
@@ -4714,8 +5066,8 @@
         weekLabel: wgM.weekLabel,
         weekStart: wgM.weekStart,
         weekEnd: wgM.weekEnd,
-        uploadedDays: wgM.uploadedDays.length,
-        simPreCount: wgM.simPreCount,
+        uploadedDays: wgM.uploadedDays.length - wPreCnt,
+        simPreCount: wgM.simPreCount + wPreCnt,
         simPostCount: wgM.simPostCount,
         simGapCount: wgM.simGapCount,
         hasPadding: wgM.hasPadding,
@@ -4758,12 +5110,15 @@
       },
       offDays: offDays,
       extraAgentDays: extraAgentDays,
+      ruleSummary: ruleSummary,
+      noStartDays: noStartDays,
+      uncoveredHours: uncoveredHours,
       shiftDurSec: shiftDurSec,
       agentPool: agentPool,
       days: daysOut,
       warnings: warnings,
       shortfallTotal: daysOut.reduce(function (s, d) { return s + d.shortfallIntervals; }, 0),
-      valid: hcAmbiguousDays.length === 0 && !workRuleViolated && warnings.every(function (w) { return w.indexOf('cannot fit') < 0 && w.indexOf('exceeds shift') < 0; })
+      valid: hcAmbiguousDays.length === 0 && noStartDays.length === 0 && !workRuleViolated && warnings.every(function (w) { return w.indexOf('cannot fit') < 0 && w.indexOf('exceeds shift') < 0; })
     };
   }
 
@@ -5139,7 +5494,7 @@
         targetMet: dayMet,
         intervals: intervalsOut,
         // Interval-level HC has no per-agent shifts: leave empty so the DES builds agents from the same interval staffing
-        agents: rDay && !intervalStaffed ? rDay.agents : []
+        agents: rDay && !intervalStaffed ? agentsOnDay(rDay, effDay.openSec, effDay.closeSec) : []
       });
     }
 
@@ -6422,6 +6777,10 @@
       paidBreaks: true,
       weeklyOffDays: 2,
       consecutiveOffDays: false,
+      minRestHours: 10,
+      maxConsecutiveDays: 6,
+      useEligibleStarts: false,
+      eligibleStarts: [],
       businessDays: [true, true, true, true, true, true, true],
       is24Hours: false,
       openTime: '',
@@ -7256,6 +7615,104 @@
     }
   }
 
+  /* "8:00", "08:00:00", "10:00 PM" -> { hhmm } on the half-hour grid, or { error } */
+  function normalizeStartTime(raw) {
+    var sec = DT.parseTimeSec(raw, false);
+    if (sec == null) return { error: 'not a time' };
+    if (sec % 1800 !== 0) return { error: 'must be on :00 or :30' };
+    return { hhmm: DT.fmtSecToHHMM(sec) };
+  }
+
+  /* Read start times from a CSV: uses the column whose header mentions start/time/shift, else the first column.
+   * A file without a header row also works. */
+  function parseEligibleStartsCSV(text) {
+    var p = DT.parseCSV(text);
+    var rows = [p.headers || []].concat(p.rows || []);
+    var hasHeader = !rows[0].some(function (c) { return DT.parseTimeSec(c, false) != null; });
+    var col = 0;
+    if (hasHeader) {
+      var score = rows[0].map(function (h) { return /start/i.test(h) ? 3 : (/time/i.test(h) ? 2 : (/shift|interval/i.test(h) ? 1 : 0)); });
+      col = Math.max(0, score.indexOf(Math.max.apply(null, score.concat([0]))));
+    } else {
+      col = Math.max(0, rows[0].findIndex(function (c) { return DT.parseTimeSec(c, false) != null; }));
+    }
+    var times = [], rejected = [], seen = {};
+    rows.slice(hasHeader ? 1 : 0).forEach(function (r) {
+      var raw = r[col] == null ? '' : String(r[col]).trim();
+      if (raw === '') return;
+      var n = normalizeStartTime(raw);
+      if (n.error) rejected.push(raw + ' (' + n.error + ')');
+      else if (!seen[n.hhmm]) { seen[n.hhmm] = true; times.push(n.hhmm); }
+    });
+    return { times: times, rejected: rejected };
+  }
+
+  function buildEligibleStartsPanel(s) {
+    if (!Array.isArray(s.eligibleStarts)) s.eligibleStarts = [];
+    function apply(list, reason) {
+      s.eligibleStarts = list.slice().sort();
+      recomputePlan(true, reason);
+      renderSettings();
+    }
+    var toggle = el('label', { class: 'check-row' }, [
+      el('input', { type: 'checkbox', id: 'eligible-starts-toggle', checked: !!s.useEligibleStarts, onchange: function (e) {
+        s.useEligibleStarts = e.target.checked;
+        recomputePlan(true, s.useEligibleStarts ? 'Eligible start times enabled' : 'Eligible start times disabled');
+        renderSettings();
+      } }),
+      'Limit shifts to eligible start times'
+    ]);
+    if (!s.useEligibleStarts) {
+      return el('div', { style: 'margin-top:12px' }, [toggle, el('span', { class: 'field-hint', text: 'Off: a shift can start at any half-hour, and all shifts end by closing time.' })]);
+    }
+    var timeInput = el('input', { type: 'time', step: 1800, id: 'eligible-start-input', 'aria-label': 'Eligible start time', style: 'width:130px' });
+    var addOne = function () {
+      var n = normalizeStartTime(timeInput.value);
+      if (n.error) { showNotice(timeInput.value ? 'Start time ' + timeInput.value + ' ' + n.error + '.' : 'Enter a start time first.', 'warn'); return; }
+      if (s.eligibleStarts.indexOf(n.hhmm) >= 0) { showNotice(n.hhmm + ' is already in the list.', 'warn'); return; }
+      apply(s.eligibleStarts.concat([n.hhmm]), 'Eligible start ' + n.hhmm + ' added');
+    };
+    timeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addOne(); } });
+    var fileInput = el('input', { type: 'file', accept: '.csv,.txt', class: 'hidden', id: 'eligible-starts-file' });
+    fileInput.addEventListener('change', function (e) {
+      if (!e.target.files || !e.target.files[0]) return;
+      var reader = new FileReader();
+      reader.onload = function (ev) {
+        var res = parseEligibleStartsCSV(String(ev.target.result || ''));
+        if (res.times.length === 0) { showNotice('No valid start times found in the file.' + (res.rejected.length > 0 ? ' Rejected: ' + res.rejected.slice(0, 5).join(', ') + '.' : ''), 'err'); return; }
+        var fresh = res.times.filter(function (t) { return s.eligibleStarts.indexOf(t) < 0; });
+        apply(s.eligibleStarts.concat(fresh), 'Eligible start times imported');
+        showNotice('Imported ' + fresh.length + ' new start time(s)' + (res.times.length > fresh.length ? ', ' + (res.times.length - fresh.length) + ' already listed' : '') + '.' + (res.rejected.length > 0 ? ' Rejected: ' + res.rejected.slice(0, 5).join(', ') + '.' : ''), res.rejected.length > 0 ? 'warn' : 'ok');
+      };
+      reader.readAsText(e.target.files[0]);
+      e.target.value = '';
+    });
+    var chips = s.eligibleStarts.map(function (t) {
+      return el('button', {
+        class: 'btn btn-sm num', type: 'button', title: 'Remove ' + t, 'aria-label': 'Remove start time ' + t,
+        onclick: function () { apply(s.eligibleStarts.filter(function (x) { return x !== t; }), 'Eligible start ' + t + ' removed'); }
+      }, [t + ' ×']);
+    });
+    var bad = STATE.roster && STATE.roster.noStartDays ? STATE.roster.noStartDays.length : 0;
+    return el('div', { style: 'margin-top:12px;display:flex;flex-direction:column;gap:10px' }, [
+      toggle,
+      el('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' }, [
+        timeInput,
+        el('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: addOne }, ['Add start time']),
+        el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { fileInput.click(); } }, ['Import CSV']),
+        el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { downloadText('eligible-start-times.csv', 'Start Time\r\n07:00\r\n14:00\r\n16:30\r\n23:30\r\n', 'text/csv;charset=utf-8'); } }, ['CSV template']),
+        el('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: s.eligibleStarts.length === 0, onclick: function () { apply([], 'Eligible start times cleared'); } }, ['Clear all']),
+        fileInput
+      ]),
+      chips.length > 0
+        ? el('div', { class: 'row', id: 'eligible-starts-list', style: 'gap:6px;flex-wrap:wrap' }, chips)
+        : el('div', { class: 'notice notice-warn', text: 'No start times added yet, so every half-hour is still allowed.' }),
+      bad > 0 ? el('div', { class: 'notice notice-err', text: 'None of these start times fits the opening hours on ' + bad + ' day(s), so nobody is scheduled there.' }) : null,
+      STATE.roster && STATE.roster.uncoveredHours ? el('div', { class: 'notice notice-warn', id: 'eligible-gap', text: 'No start time covers ' + STATE.roster.uncoveredHours + '. Calls in those hours have no staff: add a start time or lengthen the shift.' }) : null,
+      el('span', { class: 'field-hint', text: 'Use :00 or :30. A late start (e.g. 22:00) runs past midnight when the operation is open 24 hours; otherwise shifts must end by closing time.' })
+    ]);
+  }
+
   function handleCSVText(text) {
     if (!text || !text.trim()) { showNotice('No CSV content provided.', 'warn'); return; }
     STATE.rawCSV = text;
@@ -7616,11 +8073,14 @@
       el('div', { class: 'grid grid-4' }, [
         numField('Productive hours / shift', 'productiveHours', null, 0.5, null, 2, 12),
         numField('Weekly off days', 'weeklyOffDays', null, 1, 'Max work days W = min(7 − off, open days).', 0, 6),
+        numField('Min rest between shifts (h)', 'minRestHours', null, 0.5, 'From the end of one shift to the start of the next. 0 = no rule.', 0, 16),
+        numField('Max consecutive working days', 'maxConsecutiveDays', null, 1, 'Counted across week boundaries.', 1, 31),
         numField('Weekly HC override (0 = auto)', 'weeklyRosterHCOverride', null, 1, 'Replaces the CSV HC every day (daily pool mode). Daily Planner HC still wins.', 0, 1000),
         breakCountField
       ].concat(breakDurFields)),
       bDaysRow,
-      hoursRow
+      hoursRow,
+      buildEligibleStartsPanel(s)
     ]));
 
     root.appendChild(el('div', { class: 'panel' }, [
@@ -9140,6 +9600,13 @@
     if (r.warnings.length > 0) {
       root.appendChild(el('div', { class: 'notice notice-warn', text: r.warnings.length + ' roster/break notice(s): ' + r.warnings.slice(0, 3).join(' · ') }));
     }
+    var rs = r.ruleSummary;
+    if (rs && !isSchedBlocked) {
+      var rsBad = rs.restViolations + rs.streakViolations > 0;
+      root.appendChild(el('div', { class: 'notice ' + (rsBad ? 'notice-err' : 'notice-ok'), id: 'roster-rules-notice', text:
+        'Roster rules: shortest rest ' + (rs.shortestRestHours == null ? 'n/a' : rs.shortestRestHours + 'h') + ' (minimum ' + rs.minRestHours + 'h, ' + rs.restViolations + ' violations) · longest run ' +
+        rs.longestStreak + ' days (maximum ' + (rs.maxConsecutiveDays || 'none') + ', ' + rs.streakViolations + ' violations)' + (rs.unfilledAgentDays > 0 ? ' · ' + rs.unfilledAgentDays + ' agent-days unfilled to keep the rules' : '') + '.' }));
+    }
 
     // Daily HC reconciliation summary (links Daily Planner HC/Off/Abs/Shrink directly to Roster)
     var reconRows = r.days.map(function (d, di) {
@@ -9608,7 +10075,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, VBA 01–12)' }),
+          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, VBA 01–12)' }),
           el('p', { class: 'panel-sub', text: 'Every test executes live kernel, DES, roster, scheduler, and VBA reference port functions. No hardcoded results.' })
         ]),
         el('button', { class: 'btn btn-primary btn-sm', onclick: function () {
@@ -9833,7 +10300,7 @@
       targetSL: [0.01, 0.999], targetSLSec: [0, 600], targetASA: [0.5, 600], targetAnswer: [0.01, 0.999], shortAbandonSec: [0, 600],
       occCap: [0.1, 1], minStaff: [0, 500], intervalSec: [1800, 1800], shrinkage: [0, 0.9], absenteeism: [0, 0.95], adherence: [0.1, 1],
       defaultMaxPatience: [0, 3600], productiveHours: [0.5, 12], shortBreak1Min: [0, 120], lunchMin: [0, 120], shortBreak2Min: [0, 120],
-      weeklyOffDays: [0, 6], weeklyRosterHCOverride: [0, 1000], replications: [1, 500], seed: [1, 999999999], lognormalCV: [0.1, 3],
+      weeklyOffDays: [0, 6], minRestHours: [0, 16], maxConsecutiveDays: [1, 31], weeklyRosterHCOverride: [0, 1000], replications: [1, 500], seed: [1, 999999999], lognormalCV: [0.1, 3],
       drainSec: [0, 14400], bestOfNCount: [2, 500], bestOfNTopK: [2, 5]
     };
     var enums = {
@@ -9847,6 +10314,7 @@
       if (ranges[k]) ok = typeof v === 'number' && isFinite(v) && v >= ranges[k][0] && v <= ranges[k][1];
       else if (enums[k]) ok = enums[k].indexOf(v) >= 0;
       else if (k === 'breaks') ok = Array.isArray(v) && v.length <= 6 && v.every(function (b) { return b && typeof b.min === 'number' && b.min >= 0 && b.min <= 120; });
+      else if (k === 'eligibleStarts') ok = Array.isArray(v) && v.every(function (t) { return typeof t === 'string' && !normalizeStartTime(t).error && normalizeStartTime(t).hhmm === t; });
       else if (k === 'businessDays') ok = Array.isArray(v) && v.length === 7;
       else if (k === 'openTime' || k === 'closeTime') ok = v === '' || (typeof v === 'string' && DT.parseTimeSec(v, k === 'closeTime') != null);
       else if (typeof defaults[k] === 'boolean') ok = typeof v === 'boolean';
@@ -9891,7 +10359,7 @@
     resetAllAppState();
   });
 
-  window.WFM_UI = { buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -10800,6 +11268,56 @@
     push('FIX 09', 'Off-phone timing differs between replications', 'different', fxOff[0] === fxOff[1] ? 'same' : 'different', 'exact', fxOff[0] !== fxOff[1]);
 
     push('FIX 10', 'Percent parsing: "1" = 1%, "0.12" = 12%', '0.01, 0.12', DT.parsePct('1') + ', ' + DT.parsePct('0.12'), 'exact', DT.parsePct('1') === 0.01 && DT.parsePct('0.12') === 0.12);
+
+    // ---- RULE 01-06: rest, consecutive days, eligible start times, overnight shifts ----
+    var rlRows = ['Date,Interval Start,Inbound Volume,Inbound AHT,Max Patience,HC'];
+    for (var rld = 1; rld <= 21; rld++) {
+      for (var rlk = 0; rlk < 48; rlk++) {
+        rlRows.push('2027-02-' + String(rld).padStart(2, '0') + ',' + DT.fmtSecToHHMM(rlk * 1800) + ',' + (rlk < 14 ? 12 : (rlk < 40 ? 45 : 25)) + ',300,120,40');
+      }
+    }
+    var rlP = DT.parseCSV(rlRows.join('\n'));
+    var rlDays = DT.ingestMappedData(rlP, DT.autoMapColumns(rlP.headers), 'ISO', 1800, true, { model: 'ERLANG_AMAX', hcMode: 'DAILY_POOL' }).dayInputs;
+    var rlPlan = function (o) { return SC.buildPlan(JSON.parse(JSON.stringify(rlDays)), fxWith(o)); };
+    var rlScan = function (r) { // independent of the roster's own ruleSummary
+      var minRest = Infinity, streak = 0, starts = {};
+      r.agentPool.forEach(function (a) {
+        var prevEnd = null, run = 0;
+        r.days.forEach(function (d, i) {
+          var sh = a.shiftsByDay[d.date];
+          if (!sh) { run = 0; return; }
+          run++; streak = Math.max(streak, run); starts[DT.fmtSecToHHMM(sh.startSec)] = true;
+          if (prevEnd !== null) minRest = Math.min(minRest, (i * 86400 + sh.startSec - prevEnd) / 3600);
+          prevEnd = i * 86400 + sh.endSec;
+        });
+      });
+      return { rest: minRest, streak: streak, starts: Object.keys(starts).sort().join() };
+    };
+    var rlA = rlPlan({ minRestHours: 10, maxConsecutiveDays: 6 }), rlAs = rlScan(rlA.roster);
+    push('RULE 01', 'No agent gets less than 10h rest (24h operation, 3 weeks)', '>= 10', f(rlAs.rest, 1), 'exact', rlAs.rest >= 10 && rlA.roster.ruleSummary.restViolations === 0);
+    var rl3 = rlScan(rlPlan({ minRestHours: 10, maxConsecutiveDays: 4 }).roster);
+    push('RULE 02', 'Consecutive working days never exceed the setting (6 and 4)', '<= 6, <= 4', rlAs.streak + ', ' + rl3.streak, 'exact', rlAs.streak <= 6 && rl3.streak <= 4);
+    var rlOn = { minRestHours: 10, maxConsecutiveDays: 6, useEligibleStarts: true, eligibleStarts: ['07:00', '15:00', '22:30'] };
+    var rlB = rlPlan(rlOn), rlBs = rlScan(rlB.roster);
+    push('RULE 03', 'Only eligible start times are used, with rest and run limits kept', '07:00,15:00,22:30', rlBs.starts, 'exact', rlBs.starts === '07:00,15:00,22:30' && rlBs.rest >= 10 && rlBs.streak <= 6);
+    var rlNight = rlB.evalRes.days.map(function (d) { return d.intervals[4].scheduledHC; });
+    var rlHrs = 0, rlCov = 0;
+    rlB.roster.days.forEach(function (d, i) {
+      if (i > 0) rlCov += d.scheduledHC.reduce(function (n, v) { return n + v; }, 0) / 2;
+      d.agents.forEach(function (a) { if (i > 0) rlHrs += (Math.min(86400, a.endSec) - a.startSec) / 3600; });
+      if (i > 0) rlB.roster.days[i - 1].agents.forEach(function (a) { rlHrs += Math.max(0, a.endSec - 86400) / 3600; });
+    });
+    push('RULE 04', 'Overnight shifts staff 02:00 every day, incl. day 1; hours balance across midnight', 'min >= 1, diff 0', 'min ' + Math.min.apply(null, rlNight) + ', diff ' + f(rlHrs - rlCov, 3), '1e-6', Math.min.apply(null, rlNight) >= 1 && near(rlHrs, rlCov, 1e-6));
+    var rlSim = D.runSimulation(rlB.evalRes.days, fxWith({ replications: 5 }));
+    var rlEff = 0, rlAna = 0;
+    rlB.evalRes.days.forEach(function (d, i) {
+      var m = D.simulateDay(Object.assign({}, d, { dayIdx: i }), fxWith({}), [], [], false, false);
+      rlEff += m.effectiveAgentSec;
+      d.intervals.forEach(function (iv) { rlAna += iv.capacity.effectiveAgentTime; });
+    });
+    push('RULE 05', 'DES staffs overnight agents on both sides of midnight (simulated / planned time)', '1.00', f(rlEff / rlAna, 3), '0.02', Math.abs(rlEff / rlAna - 1) <= 0.02 && !rlSim.integrityError);
+    var rlCsv = window.WFM_UI.parseEligibleStartsCSV('Shift,Start Time\nM,7:00\nE,03:00 PM\nN,22:30\nX,22:30\nY,08:10\nZ,abc');
+    push('RULE 06', 'Eligible start CSV: header found, AM/PM read, duplicates merged, bad rows rejected', '07:00,15:00,22:30 / 2 rejected', rlCsv.times.join() + ' / ' + rlCsv.rejected.length + ' rejected', 'exact', rlCsv.times.join() === '07:00,15:00,22:30' && rlCsv.rejected.length === 2);
 
     return out;
   }
