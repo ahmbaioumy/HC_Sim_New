@@ -5602,7 +5602,7 @@
         : '';
 
       var totOffered = 0, totAnswered = 0, totAnsweredInT = 0, totAbandoned = 0, totShortAbn = 0, totAbnAfterT = 0;
-      var totWaitNum = 0, totInHandle = 0, totOutHandle = 0, totAllocOutHandle = 0, totUnallocOutHandle = 0, totEffTime = 0, totAvailTime = 0, totSchedTime = 0;
+      var totWaitNum = 0, totInHandle = 0, totOutHandle = 0, totAllocOutHandle = 0, totUnallocOutHandle = 0, totHandledIn = 0, totEffTime = 0, totAvailTime = 0, totSchedTime = 0;
       var totOutbound = 0, reqPeak = 0, schedPeak = 0, availPeak = 0, missedIvs = 0, gapIvSum = 0;
       var intervalsOut = [];
 
@@ -5710,6 +5710,17 @@
         var ivAnsT = calls * (metrics.pAnsInT || 0);
         var ivShort = calls * (metrics.pShortAbn || 0);
         var ivAbnAfter = calls * (metrics.pAbnAfterT || 0);
+        // Occupancy = handled work / effective agent time (abandoned or blocked calls use no agent time). Under an
+        // overloaded Erlang C interval the inbound pool is permanently busy. Offered load is kept as workloadVsCapacity.
+        var handledInSec = overloaded ? cap.effectiveInboundAgentTime
+          : (String(daySettings.model).toUpperCase() === 'ERLANG_C' ? inSec : ivAns * aht);
+        var effSec = cap.effectiveAgentTime;
+        cap.handledInboundHandleTime = handledInSec;
+        cap.workloadVsCapacity = effSec > 0 ? (inSec + obSec) / effSec : null;
+        cap.inboundOccupancy = effSec > 0 ? handledInSec / effSec : null;
+        cap.totalOccupancy = effSec > 0 ? (handledInSec + cap.allocatedOutboundHandleTime) / effSec : null;
+        cap.inboundPoolOccupancy = cap.effectiveInboundAgentTime > 0 ? handledInSec / cap.effectiveInboundAgentTime : null;
+        totHandledIn += handledInSec;
         var tMet = overloaded ? false : calls > 0 ? K.meetsTarget(metrics, daySettings) : (reqEffIn == null || evalAgents >= reqEffIn - 1e-6);
         if (!tMet && (calls > 0 || (reqEffIn && reqEffIn > 0))) missedIvs++;
 
@@ -5849,9 +5860,12 @@
         answerPct: daySLObj.answerPct,
         abandonPct: totOffered > 0 ? totAbandoned / totOffered : null,
         asa: dayASA,
-        inboundOccupancy: totEffTime > 0 ? totInHandle / totEffTime : null,
+        effectiveAgentHours: totEffTime / 3600,
+        handledInboundHours: totHandledIn / 3600,
+        workloadVsCapacity: totEffTime > 0 ? (totInHandle + totOutHandle) / totEffTime : null,
+        inboundOccupancy: totEffTime > 0 ? totHandledIn / totEffTime : null,
         outboundOccupancy: totEffTime > 0 ? totAllocOutHandle / totEffTime : null,
-        totalOccupancy: totEffTime > 0 ? (totInHandle + totAllocOutHandle) / totEffTime : null,
+        totalOccupancy: totEffTime > 0 ? (totHandledIn + totAllocOutHandle) / totEffTime : null,
         reqPeak: reqPeak,
         schedPeak: schedPeak,
         availPeak: availPeak,
@@ -8022,7 +8036,7 @@
 
     var w = { offered: 0, answered: 0, abandoned: 0, blocked: 0, overloaded: false };
     var dMet = 0, dTotal = 0, iMet = 0, iTotal = 0, cMet = 0, cTotal = 0;
-    var inH = 0, outH = 0, eff = 0, ansT = 0, sh = 0, af = 0, wait = 0, ans = 0, reqPk = 0, schedPk = 0, reqD = 0, schedD = 0;
+    var inH = 0, outH = 0, offH = 0, eff = 0, ansT = 0, sh = 0, af = 0, wait = 0, ans = 0, reqPk = 0, schedPk = 0, reqD = 0, schedD = 0;
     days.forEach(function (r) {
       var d = r.d;
       if (r.offered > 0 || d.reqPeak > 0) { dTotal++; if (r.met) dMet++; }
@@ -8031,8 +8045,8 @@
       if (d.schedPeak > schedPk) schedPk = d.schedPeak;
       reqD += d.dailyReqHC; schedD += d.dailySchedHC;
       w.offered += d.offered; ans += d.answered; w.abandoned += d.abandoned; if (d.overloaded) w.overloaded = true;
-      inH += d.workloadHours * 3600; outH += d.outboundHours * 3600;
-      if (d.totalOccupancy > 0) eff += (d.workloadHours + d.outboundHours) * 3600 / d.totalOccupancy;
+      inH += d.handledInboundHours * 3600; outH += d.allocatedOutboundHours * 3600;
+      offH += (d.workloadHours + d.outboundHours) * 3600; eff += d.effectiveAgentHours * 3600;
       if (d.asa != null) wait += d.asa * d.answered;
       d.intervals.forEach(function (iv) {
         ansT += iv.calls * (iv.metrics.pAnsInT || 0);
@@ -8054,6 +8068,7 @@
       w.abnPct = w.offered > 0 ? w.abandoned / w.offered : null;
       w.occ = eff > 0 ? (inH + outH) / eff : null;
       w.inOcc = eff > 0 ? inH / eff : null;
+      w.load = eff > 0 ? offH / eff : null;
     }
     return { src: src, mode: tm, settings: s, days: days, week: w,
       planTotals: { reqPeak: reqPk, schedPeak: schedPk, reqDaily: reqD, schedDaily: schedD, csvOffered: days.reduce(function (n, r) { return n + r.d.offered; }, 0) },
@@ -9142,7 +9157,7 @@
       makeKpi('ASA', blockedOr(w.overloaded ? na : fmtSec(w.asa)), srcName + ' · ' + (usesASA(s.targetMode) ? 'Target ≤ ' + s.targetASA + 's' : 'Answered calls only'), flag(usesASA(s.targetMode), w.asa != null && w.asa <= s.targetASA), 'Average speed of answer for answered calls only.'),
       makeKpi('Answer %', blockedOr(w.overloaded ? na : fmtPct(w.ans)), srcName + ' · ' + (usesAnswer(s.targetMode) ? 'Target ≥ ' + fmtPct(s.targetAnswer, 0) + ' · ' : '') + 'Ans / (Off − ShortAbn)', flag(usesAnswer(s.targetMode), w.ans != null && w.ans >= s.targetAnswer), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
       makeKpi('Abandon %', blockedOr(fmtPct(w.abnPct)), srcName + ' · Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
-      makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + (s.occCapEnabled ? ' · Cap ' + fmtPct(s.occCap, 0) : '') + (!isSim && w.occ > 1 ? ' · offered work exceeds capacity' : '')), (isHcBlocked || hasIntegrityError) ? 'MISS' : (!s.occCapEnabled ? null : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN')), 'Realized occupancy without silent 100% clamping.'),
+      makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + (s.occCapEnabled ? ' · Cap ' + fmtPct(s.occCap, 0) : '') + (!isSim && w.load > 1 ? ' · Workload is ' + fmtPct(w.load, w.load < 1.005 ? 1 : 0) + ' of capacity' : '')), (isHcBlocked || hasIntegrityError) ? 'MISS' : (!s.occCapEnabled ? null : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN')), isSim ? 'Realized occupancy without silent 100% clamping.' : 'Planned handled work (answered calls × AHT + allocated outbound) / effective agent time.'),
       makeKpi('Required HC', rc.ctx.reqHC != null ? String(rc.ctx.reqHC) : String(Math.ceil(pt.reqPeak)), 'Plan · weekly headcount · peak eff ' + pt.reqPeak),
       makeKpi('Scheduled HC', blockedOr(rc.ctx.rosterHC != null ? String(rc.ctx.rosterHC) : String(Math.ceil(pt.schedPeak))), 'Plan · ' + hcModeLabel + ' · peak sched ' + pt.schedPeak),
       makeKpi('Staffing Gap', blockedOr(fmtSigned(gapHC, 0) + ' ag-d'), 'Plan · Scheduled − Required, agent-days per period', isHcBlocked || gapHC < 0 ? 'MISS' : 'MET'),
@@ -12287,6 +12302,37 @@
           return out;
         });
       });
+    })();
+
+    // ---- OCC: plan occupancy counts handled work only ----
+    (function () {
+      var occDay = function (hc, calls, ob) {
+        return { date: '2026-03-02', openSec: 0, closeSec: 3600, override: {}, intervals: [0, 1].map(function (i) {
+          return { startSec: i * 1800, label: '0' + i, calls: calls + 7 * i, aht: 300, maxPatience: 120, avgPatience: 90, outboundVolume: ob, outboundAHT: 300, hc: hc, shrinkage: 0.13, adherence: 0.97 };
+        }) };
+      };
+      var occEval = function (model, hc, calls, ob) {
+        return SC.evaluatePlan([occDay(hc, calls, ob)], Object.assign({}, accSet, { model: model, hcMode: 'INTERVAL', minStaffEnabled: false }), null).days[0];
+      };
+      ['ERLANG_AMAX', 'ERLANG_A', 'ERLANG_B', 'ERLANG_C'].forEach(function (model, mi) {
+        var worst = 0, bad = 0, load = Infinity;
+        [20, 40, 73].forEach(function (hc) {
+          var d = occEval(model, hc, 400, 60);
+          [d].concat(d.intervals.map(function (x) { return x.capacity; })).forEach(function (c) {
+            [c.inboundOccupancy, c.outboundOccupancy, c.totalOccupancy].forEach(function (v) {
+              if (!(v >= 0 && v <= 1 + 1e-9)) bad++; else worst = Math.max(worst, v);
+            });
+            load = Math.min(load, c.workloadVsCapacity);
+          });
+        });
+        push('OCC 0' + (mi + 1), model + ': plan occupancy stays within 100% when understaffed, with outbound', 'max <= 1', 'max=' + f(worst, 6) + ', invalid=' + bad, '1e-9', bad === 0);
+        push('OCC 0' + (mi + 5), model + ': workload vs capacity (offered) is above 100% when overloaded', '> 1', f(load, 4), 'bounds', load > 1);
+      });
+      var one = SC.evaluatePlan([{ date: '2026-03-02', openSec: 0, closeSec: 1800, override: {}, intervals: [{ startSec: 0, label: '00', calls: 80, aht: 300, maxPatience: 120, hc: 10 }] }],
+        Object.assign({}, accSet, { model: 'ERLANG_AMAX', hcMode: 'INTERVAL', shrinkage: 0, absenteeism: 0, adherence: 1, minStaffEnabled: false }), null).days[0].intervals[0];
+      push('OCC 09', 'Inbound-only interval: plan occupancy equals the kernel carried occupancy', f(one.metrics.occupancy, 6), f(one.capacity.totalOccupancy, 6), '1e-9', one.metrics.occupancy < 1 && near(one.capacity.totalOccupancy, one.metrics.occupancy, 1e-9));
+      var full = occEval('ERLANG_C', 20, 400, 60);
+      push('OCC 10', 'Overloaded Erlang C interval: agents permanently busy (100%)', '1.0000', f(full.totalOccupancy, 4), '1e-9', near(full.totalOccupancy, 1, 1e-9));
     })();
 
     return out;
