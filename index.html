@@ -7105,14 +7105,14 @@
       weeklyRosterHCOverride: 0,
       replications: 20,
       seed: 202601,
-      arrivalMode: 'poisson',
+      arrivalMode: 'exact',
       distribution: 'exponential',
       lognormalCV: 0.6,
       drainSec: 3600,
       stochasticOffPhone: false,
       bestOfNCount: 10,
       bestOfNTopK: 3,
-      autoBestOfN: false
+      autoBestOfN: true
     };
   }
 
@@ -8411,7 +8411,7 @@
         selField('Arrival generation', 'arrivalMode', [
           ['poisson', 'Poisson random (forecast variance)'],
           ['exact', 'Exact CSV volume (match sheet counts)']
-        ], 'Poisson tests random arrival swings around forecast; Exact places the exact CSV call count per interval.'),
+        ], 'Exact (default) places the uploaded CSV call count in every interval, so there is no day-to-day volume variation and reliability looks better than with Poisson. Poisson adds random arrival swings around the forecast.'),
         selField('Service time distribution', 'distribution', [
           ['exponential', 'Exponential (memoryless)'],
           ['lognormal', 'Lognormal (heavy tail)']
@@ -8431,7 +8431,7 @@
           } }),
           'Auto-run Best-of-N with Run Simulation'
         ]),
-        el('span', { class: 'field-hint', text: 'Runs 3-stage CRN optimizer before simulation; applies winner only if it beats Baseline outside noise (slower).' })
+        el('span', { class: 'field-hint', text: 'On by default. Runs the 3-stage CRN optimizer before the simulation; applies the winner only if it beats Baseline outside noise (slower; Cancel stops it).' })
       ])
     ]));
   }
