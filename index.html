@@ -5506,6 +5506,21 @@
     return { openSec: targetOpen, closeSec: targetClose, intervals: outIvs };
   }
 
+  /* Cache of the two pure Erlang entry points: a plan rebuild repeats the same per-interval inputs many times.
+   * The key lists every parameter they read. */
+  var memo = new Map();
+  function memoCall(name, p) {
+    var key = JSON.stringify([name, p.model, p.agents, p.calls, p.aht, p.intervalSec, p.maxPatience, p.avgPatience, p.targetSLSec, p.targetASA,
+      p.shortAbandonSec, p.slDef, p.targetMode, p.targetSL, p.targetAnswer, p.occCapEnabled, p.occCap, p.outboundErlangs, p.minStaffEnabled, p.minStaff]);
+    var hit = memo.get(key);
+    if (!hit) {
+      hit = root.WFM_KERNEL[name](p);
+      if (memo.size >= 60000) memo.clear();
+      memo.set(key, hit);
+    }
+    return Object.assign({}, hit);
+  }
+
   /* Full analytical WFM pipeline: evaluates every interval + day + achievement */
   function evaluatePlan(dayInputs, settings, roster) {
     var K = root.WFM_KERNEL;
@@ -5574,7 +5589,7 @@
         var obE = obSec / ivSec;
 
         // Required effective inbound agents from Erlang engine
-        var reqRes = K.requiredStaffing(Object.assign({}, daySettings, {
+        var reqRes = memoCall('requiredStaffing', Object.assign({}, daySettings, {
           calls: calls, aht: aht, maxPatience: maxPat, avgPatience: avgPat,
           outboundErlangs: obE, intervalSec: ivSec
         }));
@@ -5611,7 +5626,7 @@
         var targetT = daySettings.targetSLSec != null ? daySettings.targetSLSec : 20;
         var cLo = Math.max(0, Math.floor(evalAgents));
         var frac = evalAgents - cLo;
-        var mLo = K.evaluateModel({
+        var mLo = memoCall('evaluateModel', {
           model: daySettings.model,
           agents: cLo,
           calls: calls, aht: aht, maxPatience: maxPat, avgPatience: avgPat,
@@ -5620,7 +5635,7 @@
         });
         var metrics = mLo;
         if (frac > 1e-9 && calls > 0) {
-          var mHi = K.evaluateModel({
+          var mHi = memoCall('evaluateModel', {
             model: daySettings.model,
             agents: cLo + 1,
             calls: calls, aht: aht, maxPatience: maxPat, avgPatience: avgPat,
