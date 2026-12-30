@@ -5851,6 +5851,7 @@
       }
     }
     var simDaysFailed = 0, simShortfall = 0;
+    var scoreMode = (settings.targetMode || 'SLA_ASA').toUpperCase();
     if (simRes && simRes.daySummaries) {
       var tSL = settings.targetSL != null ? settings.targetSL : 0.8;
       var tASA = settings.targetASA != null ? settings.targetASA : 20;
@@ -5863,15 +5864,15 @@
         tASA = dt.targetASA != null ? dt.targetASA : tASA;
         tAns = dt.targetAnswer != null ? dt.targetAnswer : tAns;
         if (ds.hitRate < 0.5) simDaysFailed++;
-        if (settings.targetMode === 'ANSWER') {
+        if (scoreMode === 'ANSWER') {
           if (ds.answerPct && ds.answerPct.mean != null && ds.answerPct.mean < tAns) {
             simShortfall += (tAns - ds.answerPct.mean);
           }
         } else {
-          if (ds.sl && ds.sl.mean != null && ds.sl.mean < tSL) {
+          if (scoreMode !== 'ASA' && ds.sl && ds.sl.mean != null && ds.sl.mean < tSL) {
             simShortfall += (tSL - ds.sl.mean);
           }
-          if (ds.asa && ds.asa.mean != null && ds.asa.mean > tASA) {
+          if (scoreMode !== 'SLA' && ds.asa && ds.asa.mean != null && ds.asa.mean > tASA) {
             simShortfall += (ds.asa.mean - tASA) / Math.max(1, tASA);
           }
         }
@@ -7617,6 +7618,23 @@
     });
   }
 
+  /* Target mode helpers: which metric(s) the chosen staffing target measures */
+  function targetModeOf(m) {
+    m = String(m || 'SLA_ASA').toUpperCase();
+    return (m === 'SLA' || m === 'ASA' || m === 'ANSWER') ? m : 'SLA_ASA';
+  }
+  function usesSL(m) { m = targetModeOf(m); return m === 'SLA' || m === 'SLA_ASA'; }
+  function usesASA(m) { m = targetModeOf(m); return m === 'ASA' || m === 'SLA_ASA'; }
+  function usesAnswer(m) { return targetModeOf(m) === 'ANSWER'; }
+  function targetName(m) { return { SLA_ASA: 'SL & ASA', SLA: 'SL', ANSWER: 'Answer %', ASA: 'ASA' }[targetModeOf(m)]; }
+  function targetSummary(s) {
+    var m = targetModeOf(s.targetMode), t = s.targetSLSec != null ? s.targetSLSec : 20;
+    if (m === 'ANSWER') return 'Target Answer ' + Math.round(s.targetAnswer * 100) + '% · T=' + t + 's';
+    if (m === 'ASA') return 'Target ASA ' + s.targetASA + 's · T=' + t + 's';
+    return Math.round(s.targetSL * 100) + '/' + t + 's' + (m === 'SLA_ASA' ? ' · ASA ' + s.targetASA + 's' : '');
+  }
+  var TARGET_MODE_OPTIONS = [['SLA_ASA', 'SLA + ASA targets'], ['SLA', 'SLA (service level) target'], ['ANSWER', 'Answer % target'], ['ASA', 'ASA target']];
+
   /* Scenario / What-If helpers (never mutate baseline data) */
   function buildScenarioSettings() {
     var sc = STATE.scenario;
@@ -7795,7 +7813,7 @@
       headers.push({ label: days[0].intervals[i].label, cls: 'center' });
       exportHeaders.push(days[0].intervals[i].label);
     }
-    var tSL = STATE.settings.targetMode === 'ANSWER' ? STATE.settings.targetAnswer : STATE.settings.targetSL;
+    var tm = targetModeOf(STATE.settings.targetMode);
     var rowNodes = [];
     var exportRows = [];
     for (var d = 0; d < days.length; d++) {
@@ -7806,17 +7824,26 @@
         if (!iv) { tr.appendChild(el('td', { class: 'heatmap-cell muted', text: '-' })); eRow.push(''); continue; }
         var bg = '#151518', fg = '#A7A7B0', txt = '-';
         if (mode === 'SL') {
-          var v = STATE.settings.targetMode === 'ANSWER' ? iv.metrics.answerPct : iv.metrics.sl;
+          var dy = days[d];
+          var v = tm === 'ANSWER' ? iv.metrics.answerPct : (tm === 'ASA' ? iv.metrics.asa : iv.metrics.sl);
+          var level = null; // 0 met, 1 near, 2 miss
           if (iv.calls === 0) { txt = '0c'; bg = '#151518'; eRow.push(''); }
+          else if (tm === 'ASA') {
+            if (v != null) { txt = Math.round(v) + ''; eRow.push(Number(v.toFixed(1))); level = v <= dy.targetASA + 1e-12 ? 0 : (v <= dy.targetASA * 1.5 ? 1 : 2); }
+            else { eRow.push(''); level = 2; }
+          }
           else if (v != null) {
             txt = Math.round(v * 100) + '';
             eRow.push(Number((v * 100).toFixed(1)));
-            if (v >= tSL) { bg = 'rgba(47,191,113,0.28)'; fg = '#C9F5DC'; }
-            else if (v >= tSL - 0.12) { bg = 'rgba(242,169,0,0.28)'; fg = '#FFE8B0'; }
-            else { bg = 'rgba(225,29,46,0.34)'; fg = '#FFD1D5'; }
+            var tv = tm === 'ANSWER' ? dy.targetAnswer : dy.targetSL;
+            var asaOk = tm !== 'SLA_ASA' || (iv.metrics.asa != null && iv.metrics.asa <= dy.targetASA + 1e-12);
+            level = (v >= tv - 1e-12 && asaOk) ? 0 : (v >= tv - 0.12 ? 1 : 2);
           } else eRow.push('');
+          if (level === 0) { bg = 'rgba(47,191,113,0.28)'; fg = '#C9F5DC'; }
+          else if (level === 1) { bg = 'rgba(242,169,0,0.28)'; fg = '#FFE8B0'; }
+          else if (level === 2) { bg = 'rgba(225,29,46,0.34)'; fg = '#FFD1D5'; }
           var td = el('td', { class: 'heatmap-cell', style: 'background:' + bg + ';color:' + fg, text: txt });
-          attachTip(td, days[d].date + ' ' + iv.label + ' · Calls: ' + iv.calls + ' · ' + (STATE.settings.targetMode === 'ANSWER' ? 'Answer %: ' : 'SL (' + STATE.settings.slDef + '): ') + fmtPct(v) + ' · Driver: ' + (iv.diagnosis ? iv.diagnosis.primary : 'Met'));
+          attachTip(td, days[d].date + ' ' + iv.label + ' · Calls: ' + iv.calls + ' · ' + (tm === 'ANSWER' ? 'Answer %: ' + fmtPct(v) : (tm === 'ASA' ? 'ASA: ' + fmtSec(v) : 'SL (' + STATE.settings.slDef + '): ' + fmtPct(v))) + ' · Driver: ' + (iv.diagnosis ? iv.diagnosis.primary : 'Met'));
           tr.appendChild(td);
         } else {
           var gap = iv.gapEff;
@@ -8161,7 +8188,7 @@
     var root = document.getElementById('view-settings');
     clearNode(root);
     var s = STATE.settings;
-    var isAnswerMode = s.targetMode === 'ANSWER';
+    var tm = targetModeOf(s.targetMode);
     function numField(label, key, scale, step, hint, min, max, isDisabled, onAfter) {
       var effMin = min != null ? min : (scale === 100 ? 0 : null);
       var effMax = max != null ? (scale === 100 ? Math.min(100, max) : max) : (scale === 100 ? 100 : null);
@@ -8243,15 +8270,12 @@
           ['C', 'Def C: Ans ≤ T / (Answered + Abn > T)'],
           ['D', 'Def D: Ans ≤ T / Offered (incl. Short Abn)']
         ], 'Applied consistently in kernel, DES, and dashboard.'),
-        selField('Staffing target mode', 'targetMode', [
-          ['SLA_ASA', 'SLA + ASA targets'],
-          ['ANSWER', 'Answer % target']
-        ]),
+        selField('Staffing target mode', 'targetMode', TARGET_MODE_OPTIONS, 'What MET / MISS measures.'),
         numField('Short abandon threshold (s)', 'shortAbandonSec', null, 1, 'Excluded from Answer % and Def A (included in Def D).', 0, 600),
-        numField('Target SL (%)', 'targetSL', 100, 1, 'Used when mode = SLA + ASA.', 1, 99.9, isAnswerMode),
-        numField('SL seconds (T)', 'targetSLSec', null, 1, 'Answer-time threshold T (s) for Service Level.', 0, 600, isAnswerMode),
-        numField('Target ASA (s)', 'targetASA', null, 1, 'ASA target only (does not change SL threshold T).', 0.5, 600, isAnswerMode),
-        numField('Target Answer (%)', 'targetAnswer', 100, 1, 'Used when mode = Answer %.', 1, 99.9, !isAnswerMode)
+        numField('Target SL (%)', 'targetSL', 100, 1, 'Used when mode is SLA or SLA + ASA.', 1, 99.9, !usesSL(tm)),
+        numField('SL seconds (T)', 'targetSLSec', null, 1, 'Answer-time threshold T (s) for Service Level. Used in every mode (SL is always reported).', 0, 600),
+        numField('Target ASA (s)', 'targetASA', null, 1, 'Used when mode is ASA or SLA + ASA (does not change T).', 0.5, 600, !usesASA(tm)),
+        numField('Target Answer (%)', 'targetAnswer', 100, 1, 'Used when mode = Answer %.', 1, 99.9, !usesAnswer(tm))
       ]),
       el('div', { class: 'row', style: 'margin-top:4px;gap:22px' }, [
         el('label', { class: 'check-row' }, [
@@ -8473,9 +8497,7 @@
       ['C', 'Def C: Ans≤T/(Ans+Abn>T)'],
       ['D', 'Def D: Ans≤T/Offered (incl. ShortAbn)']
     ].map(function (o) { return el('option', { value: o[0], text: o[1], selected: c.slDef === o[0] }); }));
-    var modeSel = el('select', { onchange: function (e) { c.targetMode = e.target.value; updateCalcFieldStates(); updateCalcOutputs(); } }, [
-      ['SLA_ASA', 'SLA + ASA'], ['ANSWER', 'Answer %']
-    ].map(function (o) { return el('option', { value: o[0], text: o[1], selected: c.targetMode === o[0] }); }));
+    var modeSel = el('select', { onchange: function (e) { c.targetMode = e.target.value; updateCalcFieldStates(); updateCalcOutputs(); } }, TARGET_MODE_OPTIONS.map(function (o) { return el('option', { value: o[0], text: o[1], selected: c.targetMode === o[0] }); }));
     var ovInput = el('input', {
       type: 'number', step: 1, min: 0, placeholder: 'Auto (required)', value: c.agentsOverride,
       oninput: function (e) { c.agentsOverride = e.target.value; updateCalcOutputs(); }
@@ -8498,11 +8520,9 @@
       fieldObj.input.disabled = !!disabled;
     }
     function updateCalcFieldStates() {
-      var ansMode = c.targetMode === 'ANSWER';
-      setFieldDisabled(fTargetSL, ansMode);
-      setFieldDisabled(fTargetSLSec, ansMode);
-      setFieldDisabled(fTargetASA, ansMode);
-      setFieldDisabled(fTargetAns, !ansMode);
+      setFieldDisabled(fTargetSL, !usesSL(c.targetMode));
+      setFieldDisabled(fTargetASA, !usesASA(c.targetMode));
+      setFieldDisabled(fTargetAns, !usesAnswer(c.targetMode));
       setFieldDisabled(fOccCap, !c.occCapEnabled);
       setFieldDisabled(fMinStaff, !c.minStaffEnabled);
     }
@@ -8512,7 +8532,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('h2', { class: 'panel-title', text: 'Single-Interval Erlang Calculator (30-min = 1800s)' }),
-        el('span', { class: 'muted', text: 'a = Calls × AHT / 1800 · Target ASA = SL threshold T' })
+        el('span', { class: 'muted', text: 'a = Calls × AHT / 1800 · SL seconds (T) applies in every target mode' })
       ]),
       el('div', { class: 'grid grid-4' }, [
         el('div', { class: 'field' }, [el('label', { text: 'Model' }), modelSel]),
@@ -8550,9 +8570,9 @@
       var kpi = el('div', { class: 'kpi-grid' }, [
         makeKpi('Erlangs (a)', m.erlangs.toFixed(2), 'Calls×AHT / 1800'),
         makeKpi('Required Agents', req.status === 'OK' ? String(req.reqAgents) : 'INFEAS', req.reqFractional != null ? 'Interp: ' + req.reqFractional.toFixed(2) : req.reason),
-        makeKpi('SL (Def ' + c.slDef + ')', fmtPct(m.sl), 'Evaluated at ' + useAgents + ' agents', m.sl != null && m.sl >= c.targetSL ? 'MET' : 'MISS'),
-        makeKpi('ASA', fmtSec(m.asa), 'Target ≤ ' + c.targetASA + 's', m.asa != null && m.asa <= c.targetASA ? 'MET' : 'MISS'),
-        makeKpi('Answer %', fmtPct(m.answerPct), 'Ans / (Off − ShortAbn)'),
+        makeKpi('SL (Def ' + c.slDef + ')', fmtPct(m.sl), 'Evaluated at ' + useAgents + ' agents', usesSL(c.targetMode) ? (m.sl != null && m.sl >= c.targetSL ? 'MET' : 'MISS') : null),
+        makeKpi('ASA', fmtSec(m.asa), usesASA(c.targetMode) ? 'Target ≤ ' + c.targetASA + 's' : 'Answered calls only', usesASA(c.targetMode) ? (m.asa != null && m.asa <= c.targetASA ? 'MET' : 'MISS') : null),
+        makeKpi('Answer %', fmtPct(m.answerPct), 'Ans / (Off − ShortAbn)', usesAnswer(c.targetMode) ? (m.answerPct != null && m.answerPct >= c.targetAnswer - 1e-12 ? 'MET' : 'MISS') : null),
         makeKpi('Abandon %', fmtPct(m.abandonPct), 'P(wait) = ' + fmtPct(m.pw)),
         makeKpi('Occupancy', fmtPct(m.occupancy), 'Carried / agents'),
         makeKpi('Binding Constraint', req.bindingConstraint, 'At req staffing'),
@@ -8798,9 +8818,9 @@
       showBlockedKpi
         ? makeKpi('Blocked', fmtNum(dispBlk, 0), srcTag + ' · Abn ' + fmtNum(dispAbn, 0), null, 'Erlang B calls rejected immediately with zero wait and no queue entry.')
         : makeKpi('Abandoned', fmtNum(dispAbn, 0), srcTag, null, 'Inbound callers reaching max patience limit.'),
-      makeKpi('SL (Def ' + s.slDef + ')', isHcBlocked ? 'BLOCKED' : fmtPct(dispSL), 'Target ≥ ' + fmtPct(s.targetSL, 0) + ' in ' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's', isHcBlocked ? 'MISS' : (dispSL != null && dispSL >= s.targetSL ? 'MET' : 'MISS'), 'Definition ' + s.slDef + ' denominator: ' + (s.slDef === 'A' ? 'Offered − Short Abandons' : s.slDef === 'B' ? 'Answered' : s.slDef === 'D' ? 'Total Offered (incl. Short Abandons)' : 'Answered + Abandoned > T')),
-      makeKpi('ASA', isHcBlocked ? 'BLOCKED' : fmtSec(dispASA), 'Target ≤ ' + s.targetASA + 's', isHcBlocked ? 'MISS' : (dispASA != null && dispASA <= s.targetASA ? 'MET' : 'MISS'), 'Average speed of answer for answered calls only.'),
-      makeKpi('Answer %', isHcBlocked ? 'BLOCKED' : fmtPct(dispAnsPct), 'Ans / (Off − ShortAbn)', isHcBlocked ? 'MISS' : (dispAnsPct != null && dispAnsPct >= s.targetAnswer ? 'MET' : 'MISS'), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
+      makeKpi('SL (Def ' + s.slDef + ')', isHcBlocked ? 'BLOCKED' : fmtPct(dispSL), usesSL(s.targetMode) ? ('Target ≥ ' + fmtPct(s.targetSL, 0) + ' in ' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's') : ('Answered within ' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's'), !usesSL(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispSL != null && dispSL >= s.targetSL ? 'MET' : 'MISS'), 'Definition ' + s.slDef + ' denominator: ' + (s.slDef === 'A' ? 'Offered − Short Abandons' : s.slDef === 'B' ? 'Answered' : s.slDef === 'D' ? 'Total Offered (incl. Short Abandons)' : 'Answered + Abandoned > T')),
+      makeKpi('ASA', isHcBlocked ? 'BLOCKED' : fmtSec(dispASA), usesASA(s.targetMode) ? 'Target ≤ ' + s.targetASA + 's' : 'Answered calls only', !usesASA(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispASA != null && dispASA <= s.targetASA ? 'MET' : 'MISS'), 'Average speed of answer for answered calls only.'),
+      makeKpi('Answer %', isHcBlocked ? 'BLOCKED' : fmtPct(dispAnsPct), usesAnswer(s.targetMode) ? 'Target ≥ ' + fmtPct(s.targetAnswer, 0) + ' · Ans / (Off − ShortAbn)' : 'Ans / (Off − ShortAbn)', !usesAnswer(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispAnsPct != null && dispAnsPct >= s.targetAnswer ? 'MET' : 'MISS'), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
       makeKpi('Abandon %', isHcBlocked ? 'BLOCKED' : fmtPct(dispAbnPct), 'Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
       makeKpi('Total Occupancy', isHcBlocked ? 'BLOCKED' : fmtPct(dispOcc), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : ('In: ' + fmtPct(useSim ? sim.overall.inboundOccupancy.mean : wInOcc) + ' · Cap ' + fmtPct(s.occCap, 0)), (isHcBlocked || hasIntegrityError) ? 'MISS' : (dispOcc != null && dispOcc <= s.occCap ? 'MET' : 'WARN'), 'Raw realized occupancy in DES without silent 100% clamping. Values >100% trigger INTEGRITY_ERROR.'),
       makeKpi('Required HC', STATE.roster ? String(STATE.roster.reqWeeklyHC) : String(Math.ceil(wReqPk)), 'Weekly roster req · Peak eff ' + wReqPk),
@@ -8815,7 +8835,7 @@
       el('div', { class: 'ach-cell' }, [
         el('div', { class: 'kpi-label' }, ['A. Daily Target Achievement', el('span', { class: isHcBlocked ? 'st-miss' : (ach.dailyTargetAchievement.pct >= 0.8 ? 'st-met' : 'st-miss'), text: isHcBlocked ? 'BLOCKED' : (ach.dailyTargetAchievement.met + '/' + ach.dailyTargetAchievement.total + ' days') })]),
         el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : fmtPct(ach.dailyTargetAchievement.pct) }),
-        el('div', { class: 'kpi-sub', text: 'Analytical plan: did the daily total meet ' + (s.targetMode === 'ANSWER' ? 'Answer %' : 'SL & ASA') + '?' })
+        el('div', { class: 'kpi-sub', text: 'Analytical plan: did the daily total meet ' + targetName(s.targetMode) + '?' })
       ]),
       el('div', { class: 'ach-cell' }, [
         el('div', { class: 'kpi-label' }, ['B. Interval Achievement', el('span', { class: 'muted num', text: isHcBlocked ? 'BLOCKED' : (ach.intervalAchievement.missed + ' missed') })]),
@@ -8871,10 +8891,15 @@
 
     // Secondary charts grid: Occupancy Trend + Theoretical vs Simulated SL
     var labels = days.map(function (d) { return d.date; });
-    var thSLs = days.map(function (d) { return d.sl; });
-    var simSLs = sim ? sim.daySummaries.map(function (d) { return d.sl.mean; }) : [];
-    var seriesComp = [{ name: 'Theoretical SL', values: thSLs, color: '#7DA2D6' }];
-    if (sim) seriesComp.push({ name: 'Simulated SL', values: simSLs, color: '#2FBF71' });
+    var cmpMode = targetModeOf(s.targetMode);
+    var cmpKey = cmpMode === 'ANSWER' ? 'answerPct' : (cmpMode === 'ASA' ? 'asa' : 'sl');
+    var cmpName = cmpMode === 'ANSWER' ? 'Answer %' : (cmpMode === 'ASA' ? 'ASA (s)' : 'SL');
+    var cmpTarget = cmpMode === 'ANSWER' ? s.targetAnswer : (cmpMode === 'ASA' ? s.targetASA : s.targetSL);
+    var thSLs = days.map(function (d) { return d[cmpKey]; });
+    var simSLs = sim ? sim.daySummaries.map(function (d) { return d[cmpKey].mean; }) : [];
+    var seriesComp = [{ name: 'Theoretical ' + cmpName, values: thSLs, color: '#7DA2D6' }];
+    if (sim) seriesComp.push({ name: 'Simulated ' + cmpName, values: simSLs, color: '#2FBF71' });
+    var cmpMax = cmpMode === 'ASA' ? Math.ceil(thSLs.concat(simSLs).reduce(function (m, v) { return (typeof v === 'number' && isFinite(v) && v > m) ? v : m; }, cmpTarget) * 1.15) : 1.0;
 
     root.appendChild(el('div', { class: 'grid grid-2' }, [
       el('div', { class: 'panel' }, [
@@ -8890,12 +8915,12 @@
       ]),
       el('div', { class: 'panel' }, [
         el('div', { class: 'panel-head' }, [
-          el('h2', { class: 'panel-title', text: 'Theoretical vs Simulated SL' }),
+          el('h2', { class: 'panel-title', text: 'Theoretical vs Simulated ' + cmpName }),
           el('div', { class: 'chart-legend' }, seriesComp.map(function (sr) {
             return el('span', { class: 'leg-item' }, [el('span', { class: 'leg-box', style: 'background:' + sr.color }), sr.name]);
           }))
         ]),
-        el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(labels, seriesComp, 1.0, true, s.targetSL)])
+        el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(labels, seriesComp, cmpMax, cmpMode !== 'ASA', cmpTarget)])
       ])
     ]));
 
@@ -9021,8 +9046,8 @@
     // Heatmaps
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: 'Interval Service Level Heatmap (%)' }),
-        el('span', { class: 'muted', text: 'Green ≥ target · Amber within 12pp · Red >12pp below target · Hover any cell for diagnosis' })
+        el('h2', { class: 'panel-title', text: usesAnswer(s.targetMode) ? 'Interval Answer % Heatmap' : (targetModeOf(s.targetMode) === 'ASA' ? 'Interval ASA Heatmap (seconds)' : 'Interval Service Level Heatmap (%)') }),
+        el('span', { class: 'muted', text: ({ SLA: 'Green ≥ SL target · Amber within 12pp · Red >12pp below target', SLA_ASA: 'Green = SL and ASA targets met · Amber SL within 12pp of target · Red >12pp below', ANSWER: 'Green ≥ Answer % target · Amber within 12pp · Red >12pp below target', ASA: 'Green ≤ ASA target · Amber up to 1.5× target · Red above' })[targetModeOf(s.targetMode)] + ' · Hover any cell for diagnosis' })
       ]),
       buildHeatmapTable(days, 'SL')
     ]));
@@ -9105,7 +9130,7 @@
           chartMultiDayBarSVG(['SL %', 'Answer %', 'Interval Ach %'], [
             { name: 'Baseline', values: [wSL.sl, wSL.answerPct, ach.intervalAchievement.pct], color: '#7DA2D6' },
             { name: 'Scenario', values: [scSL.sl, scSL.answerPct, scEval.achievement.intervalAchievement.pct], color: '#E11D2E' }
-          ], 1.0, true, s.targetSL)
+          ], 1.0, true, usesAnswer(s.targetMode) ? s.targetAnswer : (usesSL(s.targetMode) ? s.targetSL : null))
         ])
       ])
     ]));
@@ -9137,6 +9162,11 @@
     var isBlockedP = Boolean(curEval.hcBlocked || ambDaysP.length > 0);
     if (isBlockedP) root.appendChild(buildHcAmbiguityPanel(ambDaysP));
 
+    var pm = targetModeOf(STATE.settings.targetMode);
+    var tCol = pm === 'ANSWER' ? { key: 'targetAnswer', scale: 100, min: 1, max: 99.9, step: 1, label: 'Ans Tgt %', exp: 'Ans_Tgt_Pct' }
+      : pm === 'ASA' ? { key: 'targetASA', scale: null, min: 0.5, max: 600, step: 1, label: 'ASA Tgt s', exp: 'ASA_Tgt_s' }
+      : { key: 'targetSL', scale: 100, min: 1, max: 99.9, step: 1, label: 'SL Tgt %', exp: 'SL_Tgt_Pct' };
+    var tColDefault = +(STATE.settings[tCol.key] * (tCol.scale || 1)).toFixed(1);
     var pRowNodes = [];
     var pExportRows = [];
     STATE.dayInputs.forEach(function (inp, idx) {
@@ -9206,7 +9236,7 @@
         shrPctVal, Number(cd.shrinkHC.toFixed(2)),
         Number(cd.availHC.toFixed(2)),
         ov.adherence != null ? Number((ov.adherence * 100).toFixed(1)) : adhPctVal,
-        ov.targetSL != null ? Number((ov.targetSL * 100).toFixed(1)) : Number((STATE.settings.targetSL * 100).toFixed(1)),
+        ov[tCol.key] != null ? Number((ov[tCol.key] * (tCol.scale || 1)).toFixed(1)) : tColDefault,
         bd.sl != null ? Number((bd.sl * 100).toFixed(2)) : '',
         cd.sl != null ? Number((cd.sl * 100).toFixed(2)) : '',
         cd.asa != null ? Number(cd.asa.toFixed(2)) : '',
@@ -9234,7 +9264,7 @@
         el('td', { class: 'num right muted', text: cd.shrinkHC.toFixed(1) }),
         availTd,
         el('td', null, [mkInp('adherence', 100, adhPctVal, 10, 100, 0.5)]),
-        el('td', null, [mkInp('targetSL', 100, +(STATE.settings.targetSL * 100).toFixed(1), 1, 99.9, 1)]),
+        el('td', null, [mkInp(tCol.key, tCol.scale, tColDefault, tCol.min, tCol.max, tCol.step)]),
         el('td', { class: 'num right muted', text: fmtPct(bd.sl) }),
         el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtPct(cd.sl) }),
         el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtSec(cd.asa) }),
@@ -9279,14 +9309,14 @@
           { label: 'Abs %', cls: '' }, { label: 'Abs', cls: 'right' },
           { label: 'Shrinkage % excl. brk', cls: '' }, { label: 'Shrink', cls: 'right' },
           { label: 'Avail', cls: 'right' },
-          { label: 'Adh %', cls: '' }, { label: 'SL Tgt %', cls: '' }, { label: 'Orig SL', cls: 'right' },
+          { label: 'Adh %', cls: '' }, { label: tCol.label, cls: '' }, { label: 'Orig SL', cls: 'right' },
           { label: 'Mod SL', cls: 'right' }, { label: 'Mod ASA', cls: 'right' },
           { label: 'Status', cls: 'right' },
           { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
           { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
           { label: '', cls: '' }
         ],
-        exportHeaders: ['Date', 'Vol', 'HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', 'SL_Tgt_Pct', 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
+        exportHeaders: ['Date', 'Vol', 'HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', tCol.exp, 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
         rowNodes: pRowNodes,
         exportRows: pExportRows,
         exportName: 'queuelab-daily-planner',
@@ -10537,13 +10567,12 @@
   };
   function updateChrome() {
     document.getElementById('topbar-title').textContent = VIEW_TITLES[STATE.view] || STATE.view;
-    var targetT = STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20;
-    var meta = modelLabel(STATE.settings.model) + ' · SL Def ' + STATE.settings.slDef + ' (' + Math.round(STATE.settings.targetSL * 100) + '/' + targetT + 's)';
+    var meta = modelLabel(STATE.settings.model) + ' · SL Def ' + STATE.settings.slDef + ' (' + targetSummary(STATE.settings) + ')';
     if (STATE.dayInputs.length > 0) meta += ' · ' + STATE.dayInputs.length + ' days';
     if (STATE.resultsOutdated) meta += ' · OUT OF DATE';
     document.getElementById('topbar-meta').textContent = meta;
     document.getElementById('side-model-line').textContent = 'Model: ' + modelLabel(STATE.settings.model);
-    document.getElementById('side-sl-line').textContent = 'SL Def: ' + STATE.settings.slDef + ' · ' + Math.round(STATE.settings.targetSL * 100) + '/' + targetT + 's';
+    document.getElementById('side-sl-line').textContent = 'SL Def: ' + STATE.settings.slDef + ' · ' + targetSummary(STATE.settings);
 
     // Yellow out-of-date highlight on Results sidebar nav & topbar Re-run button
     var resBtn = document.querySelector('.nav-btn[data-view="results"]');
