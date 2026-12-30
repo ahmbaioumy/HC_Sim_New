@@ -10819,7 +10819,32 @@
     resetAllAppState();
   });
 
-  window.WFM_UI = { fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  /* Self-test hook: type a value key by key into a Settings number box, commit it, then restore the state */
+  function probeNumberBox(label, typed) {
+    var keep = { settings: JSON.parse(JSON.stringify(STATE.settings)), sim: STATE.simOutdated, res: STATE.resultsOutdated, why: STATE.outdatedReason };
+    var had = takePending();
+    renderSettings();
+    var box = Array.prototype.filter.call(document.querySelectorAll('#view-settings .field'), function (f) { return f.querySelector('label').textContent === label; })[0].querySelector('input');
+    var seen = [];
+    box.value = '';
+    for (var i = 0; i < typed.length; i++) {
+      box.value += typed[i];
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      seen.push(box.value);
+    }
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    var shown = box.value;
+    takePending();
+    STATE.settings = keep.settings;
+    STATE.simOutdated = keep.sim; STATE.resultsOutdated = keep.res; STATE.outdatedReason = keep.why;
+    if (had) recomputePlan(had.rebuild, had.reason);
+    renderSettings();
+    updateChrome();
+    document.getElementById('global-notice').classList.add('hidden');
+    return { whileTyping: seen.join('|'), committed: shown };
+  }
+
+  window.WFM_UI = { buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -11877,6 +11902,41 @@
     var ob3a = obRow(obDays('2027-01-04'), '2027-01-01'), ob3b = obRow(obDays('2027-01-02', 32400), '2027-01-01');
     var ob3Got = [ob3a.out, ob3a.done + ob3a.unf, ob3b.out, ob3b.done + ob3b.unf].join(', ');
     push('OBC 03', 'No carry when the next date is missing or does not open at 00:00', '0, 6, 0, 6', ob3Got, 'exact', ob3Got === '0, 6, 0, 6');
+
+    var uiBase = { model: 'ERLANG_AMAX', slDef: 'A', calls: 100, aht: 240, maxPatience: 180, intervalSec: 1800, targetSL: 0.8, targetSLSec: 20, targetASA: 5, targetAnswer: 0.9, shortAbandonSec: 5 };
+    var uiReq = function (mode, extra) { return K.requiredStaffing(Object.assign({}, uiBase, extra || {}, { targetMode: mode })).reqAgents; };
+    var ui1 = ['SLA', 'ANSWER', 'ASA', 'SLA_ASA'].map(function (m) { return uiReq(m); }).join(', ');
+    push('UI 01', 'Target modes SLA / Answer % / ASA / SLA+ASA size differently', '17, 13, 19, 19', ui1, 'exact', ui1 === '17, 13, 19, 19');
+    var ui2 = [uiReq('SLA', { targetASA: 1, targetAnswer: 0.99 }), uiReq('ANSWER', { targetASA: 1, targetSL: 0.99 }), uiReq('ASA', { targetSL: 0.99, targetAnswer: 0.99 })].join(', ');
+    var uiMet = { sl: 0.9, asa: 30, answerPct: 0.5 };
+    var ui2m = ['SLA', 'ASA', 'ANSWER', 'SLA_ASA'].map(function (m) { return K.meetsTarget(uiMet, { targetMode: m, targetSL: 0.8, targetASA: 20, targetAnswer: 0.9 }); }).join(',');
+    push('UI 02', 'Each single-metric mode ignores the other targets (sizing and MET/MISS)', '17, 13, 19 | true,false,false,false', ui2 + ' | ' + ui2m, 'exact', ui2 === '17, 13, 19' && ui2m === 'true,false,false,false');
+    var uiSim = { daySummaries: [{ offered: 10, hitRate: 0, sl: { mean: 0.7 }, asa: { mean: 40 }, answerPct: { mean: 0.6 } }], overall: {} };
+    var ui3 = ['SLA', 'ASA', 'ANSWER', 'SLA_ASA'].map(function (m) {
+      return SC.scoreCandidate({}, { days: [{ targetMet: false, offered: 10, intervals: [] }] }, uiSim, { targetMode: m, targetSL: 0.8, targetASA: 20, targetAnswer: 0.9 }).simShortfall.toFixed(2);
+    }).join(', ');
+    push('UI 03', 'Best-of-N shortfall uses only the metric of the chosen mode', '0.10, 1.00, 0.30, 1.10', ui3, 'exact', ui3 === '0.10, 1.00, 0.30, 1.10');
+    var uiDef = window.WFM_UI.getDefaultSettings();
+    var ui4 = [uiDef.arrivalMode, uiDef.autoBestOfN, uiDef.targetMode].join(', ');
+    push('UI 04', 'Defaults: exact CSV arrivals, auto Best-of-N on, SLA + ASA', 'exact, true, SLA_ASA', ui4, 'exact', ui4 === 'exact, true, SLA_ASA');
+
+    var uiBuilt = 0, uiRows = [];
+    for (var uir = 0; uir < 20000; uir++) uiRows.push(uir);
+    var uiState = window.WFM_UI.state;
+    delete uiState.tablePages['selftest-paged']; delete uiState.tablePageSizes['selftest-paged'];
+    var uiTbl = window.WFM_UI.buildPagedTable({ id: 'selftest-paged', headers: ['N'], rows: uiRows, row: function (n) { uiBuilt++; var tr = document.createElement('tr'); tr.appendChild(document.createElement('td')).textContent = n; return tr; } });
+    var ui5 = [uiBuilt, uiTbl.querySelectorAll('tbody tr').length];
+    var uiSel = uiTbl.querySelector('select');
+    uiBuilt = 0; uiSel.value = '0'; uiSel.dispatchEvent(new Event('change'));
+    ui5.push(uiBuilt, uiTbl.querySelectorAll('tbody tr').length, uiSel.options[uiSel.selectedIndex].text);
+    uiTbl.querySelector('[title="Last page"]').click();
+    ui5.push(uiTbl.querySelectorAll('tbody tr').length, uiTbl.querySelector('tbody tr:last-child').textContent);
+    delete uiState.tablePages['selftest-paged']; delete uiState.tablePageSizes['selftest-paged'];
+    push('UI 05', 'Paged table, 20,000 rows: builds only the visible page; All = 800 rows; pager reaches the end', '10, 10, 800, 800, All (max 800), 800, 19999', ui5.join(', '), 'exact', ui5.join(', ') === '10, 10, 800, 800, All (max 800), 800, 19999');
+
+    var ui6a = window.WFM_UI.probeNumberBox('Adherence (%)', '95'), ui6b = window.WFM_UI.probeNumberBox('Adherence (%)', '150');
+    var ui6 = ui6a.whileTyping + ' -> ' + ui6a.committed + ' ; ' + ui6b.whileTyping + ' -> ' + ui6b.committed;
+    push('UI 06', 'Percent box (min 10, max 100) is not rewritten while typing and clamps on commit', '9|95 -> 95 ; 1|15|150 -> 100', ui6, 'exact', ui6 === '9|95 -> 95 ; 1|15|150 -> 100');
 
     return out;
   }
