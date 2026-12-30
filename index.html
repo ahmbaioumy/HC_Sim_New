@@ -7286,12 +7286,21 @@
     return btn;
   }
 
+  var MAX_PAGE_ROWS = 800;
+  function debounce(fn, ms) {
+    var t = null;
+    return function () { clearTimeout(t); t = setTimeout(fn, ms); };
+  }
+
   /* Universal in-place paginated table with CSV export button */
   function buildPagedTable(opts) {
     var id = opts.id;
     var headers = opts.headers || [];
-    var rowNodes = opts.rowNodes || [];
-    var total = rowNodes.length;
+    /* Large tables pass `rows` (data) + `row` (builder): only the visible page gets DOM nodes.
+     * Small tables may still pass ready-made `rowNodes`. */
+    var lazy = typeof opts.row === 'function';
+    var items = (lazy ? opts.rows : opts.rowNodes) || [];
+    var total = items.length;
     var defaultSize = opts.defaultSize || 10;
     var pageSize = STATE.tablePageSizes[id] != null ? STATE.tablePageSizes[id] : defaultSize;
     if (STATE.tablePages[id] == null) STATE.tablePages[id] = 1;
@@ -7340,7 +7349,7 @@
         drawPage();
       }
     }, [10, 25, 50, 100, 0].map(function (n) {
-      return el('option', { value: String(n), text: n === 0 ? 'All' : String(n), selected: pageSize === n });
+      return el('option', { value: String(n), text: n === 0 ? 'All (max ' + MAX_PAGE_ROWS + ')' : String(n), selected: pageSize === n });
     }));
     var btnFirst = el('button', { class: 'pager-btn', type: 'button', text: '«', title: 'First page', onclick: function () { STATE.tablePages[id] = 1; drawPage(); } });
     var btnPrev = el('button', { class: 'pager-btn', type: 'button', text: '‹', title: 'Previous page', onclick: function () { STATE.tablePages[id] = Math.max(1, (STATE.tablePages[id] || 1) - 1); drawPage(); } });
@@ -7357,7 +7366,7 @@
 
     function drawPage() {
       var ps = STATE.tablePageSizes[id] != null ? STATE.tablePageSizes[id] : defaultSize;
-      var effSize = ps === 0 ? Math.max(1, total) : ps;
+      var effSize = ps === 0 ? Math.max(1, Math.min(total, MAX_PAGE_ROWS)) : Math.min(ps, MAX_PAGE_ROWS);
       var totalPages = Math.max(1, Math.ceil(total / effSize));
       var curPage = Math.max(1, Math.min(totalPages, STATE.tablePages[id] || 1));
       STATE.tablePages[id] = curPage;
@@ -7368,7 +7377,9 @@
       if (total === 0) {
         tbody.appendChild(el('tr', null, [el('td', { colspan: String(headers.length), class: 'muted center', text: 'No rows' })]));
       } else {
-        for (var i = start; i < end; i++) tbody.appendChild(rowNodes[i]);
+        var frag = document.createDocumentFragment();
+        for (var i = start; i < end; i++) frag.appendChild(lazy ? opts.row(items[i], i) : items[i]);
+        tbody.appendChild(frag);
       }
       countLabel.textContent = (opts.caption ? opts.caption + ' · ' : '') + total + ' row' + (total === 1 ? '' : 's');
       rangeTxt.textContent = total === 0 ? 'Showing 0 of 0' : ('Showing ' + (start + 1) + '–' + end + ' of ' + total);
@@ -7814,9 +7825,7 @@
       exportHeaders.push(days[0].intervals[i].label);
     }
     var tm = targetModeOf(STATE.settings.targetMode);
-    var rowNodes = [];
-    var exportRows = [];
-    for (var d = 0; d < days.length; d++) {
+    var heatRow = function (d) {
       var tr = el('tr', null, [el('td', { class: 'num nowrap', text: days[d].date })]);
       var eRow = [days[d].date];
       for (var k = 0; k < maxIv; k++) {
@@ -7860,15 +7869,16 @@
           tr.appendChild(td2);
         }
       }
-      rowNodes.push(tr);
-      exportRows.push(eRow);
-    }
+      return { tr: tr, exp: eRow };
+    };
+    var dayIdxs = days.map(function (_, i) { return i; });
     return buildPagedTable({
       id: 'heatmap-' + mode,
       headers: headers,
       exportHeaders: exportHeaders,
-      rowNodes: rowNodes,
-      exportRows: exportRows,
+      rows: dayIdxs,
+      row: function (d) { return heatRow(d).tr; },
+      exportRows: function () { return dayIdxs.map(function (d) { return heatRow(d).exp; }); },
       exportName: mode === 'SL' ? 'queuelab-sl-heatmap' : 'queuelab-gap-heatmap',
       sheetName: mode === 'SL' ? 'SL Heatmap' : 'Gap Heatmap',
       defaultSize: 10
@@ -8129,10 +8139,11 @@
     var prevTableNode = buildPagedTable({
       id: 'mapping-preview',
       headers: p.headers,
-      rowNodes: p.rows.map(function (r) {
+      rows: p.rows,
+      row: function (r) {
         return el('tr', null, p.headers.map(function (_, i) { return el('td', { class: 'num', text: r[i] || '' }); }));
-      }),
-      exportRows: p.rows.map(function (r) { return p.headers.map(function (_, i) { return r[i] || ''; }); }),
+      },
+      exportRows: function () { return p.rows.map(function (r) { return p.headers.map(function (_, i) { return r[i] || ''; }); }); },
       exportName: 'queuelab-raw-preview',
       sheetName: 'Raw Preview',
       defaultSize: 10
@@ -9470,7 +9481,7 @@
     var qInput = el('input', {
       type: 'text', placeholder: 'Search call ref or agent (e.g. IN-call-01, A003)...',
       style: 'width:260px', value: sq.query,
-      oninput: function (e) { sq.query = e.target.value; renderTable(); }
+      oninput: debounce(function () { sq.query = qInput.value; renderTable(); }, 250)
     });
 
     var tableHost = el('div');
@@ -9505,7 +9516,7 @@
       });
       countTag.textContent = fmtNum(filtered.length, 0) + ' of ' + fmtNum(allCalls.length, 0) + ' calls shown';
 
-      var rowNodes = filtered.map(function (c) {
+      var buildRow = function (c) {
         var stCls = (c.status === 'Answered' || c.status === 'Handled') ? 'st-met'
           : (c.status === 'Blocked' || c.status === 'Abandoned' || c.status === 'Unfinished') ? 'st-miss' : 'st-warn';
         var slTxt = c.inSL === true ? 'MET' : (c.inSL === false ? 'MISS' : '—');
@@ -9526,9 +9537,9 @@
           el('td', { class: 'right' }, [el('span', { class: stCls, text: c.status })]),
           el('td', { class: 'num', text: c.agentId || '—' })
         ]);
-      });
+      };
 
-      var expRows = filtered.map(function (c) {
+      var expRows = function () { return filtered.map(function (c) {
         return [
           c._date, c.ref, c.type, c.intervalLabel,
           fmtClockHMS(c.arrivalSec), fmtClockHMS(c.answerSec), fmtClockHMS(c.endSec),
@@ -9540,7 +9551,7 @@
           c.status,
           c.agentId || ''
         ];
-      });
+      }); };
 
       tableHost.appendChild(buildPagedTable({
         id: 'simqueue-calls',
@@ -9550,7 +9561,8 @@
           { label: 'Wait', cls: 'right' }, { label: 'Handle (AHT)', cls: 'right' }, { label: 'Patience', cls: 'right' },
           { label: 'Q @ Arr', cls: 'right' }, { label: 'SL', cls: 'right' }, { label: 'Status', cls: 'right' }, { label: 'Agent', cls: '' }
         ],
-        rowNodes: rowNodes,
+        rows: filtered,
+        row: buildRow,
         exportRows: expRows,
         exportName: 'queuelab-simulated-calls-' + (isAllDates ? 'all-dates' : sq.date),
         sheetName: 'Simulated Calls',
@@ -9674,7 +9686,7 @@
     var qInput = el('input', {
       type: 'text', placeholder: 'Search agent, call ref, or detail...',
       style: 'width:250px', value: sa.query || '',
-      oninput: function (e) { sa.query = e.target.value; renderTimelineTable(); }
+      oninput: debounce(function () { sa.query = qInput.value; renderTimelineTable(); }, 250)
     });
 
     var tlHost = el('div');
@@ -9711,7 +9723,7 @@
       });
       tlCountTag.textContent = fmtNum(filtered.length, 0) + ' of ' + fmtNum(allEvents.length, 0) + ' events shown';
 
-      var rowNodes = filtered.map(function (ev) {
+      var buildRow = function (ev) {
         var stCls = (ev.state === 'Available' || ev.state === 'Login') ? 'st-met'
           : (ev.state === 'Busy (IN)' || ev.state === 'Busy (OB)') ? 'st-warn'
           : (ev.state === 'Logout') ? 'muted' : '';
@@ -9728,9 +9740,9 @@
           el('td', { class: 'num right', text: String(ev.queueAtStart != null ? ev.queueAtStart : 0) }),
           el('td', { class: 'num', text: callIdTxt })
         ]);
-      });
+      };
 
-      var expRows = filtered.map(function (ev) {
+      var expRows = function () { return filtered.map(function (ev) {
         var callIdExp = (ev.state === 'Busy (IN)' || ev.state === 'Busy (OB)') ? (ev.detail || '') : '';
         return [
           ev.agentId, ev._date, ev.intervalLabel, ev.state,
@@ -9738,7 +9750,7 @@
           ev.durationSec > 0 ? fmtDurHMS(ev.durationSec) : '0:00:00',
           ev.detail || '', ev.queueAtStart != null ? ev.queueAtStart : 0, callIdExp
         ];
-      });
+      }); };
 
       tlHost.appendChild(buildPagedTable({
         id: 'simagents-events',
@@ -9748,7 +9760,8 @@
           { label: 'Duration', cls: 'right' }, { label: 'Detail / Call Ref', cls: '' }, { label: 'Q @ Start', cls: 'right' },
           { label: 'Call ID', cls: '' }
         ],
-        rowNodes: rowNodes,
+        rows: filtered,
+        row: buildRow,
         exportRows: expRows,
         exportName: 'queuelab-simulated-agent-timeline-' + (saAllDates ? 'all-dates' : sa.date),
         sheetName: 'Agent Timeline',
@@ -9764,7 +9777,7 @@
     var sumQInput = el('input', {
       type: 'text', placeholder: 'Search agent ID or date (e.g. A001)...',
       style: 'width:260px', value: sa.summaryQuery || '',
-      oninput: function (e) { sa.summaryQuery = e.target.value; renderSummaryTable(); }
+      oninput: debounce(function () { sa.summaryQuery = sumQInput.value; renderSummaryTable(); }, 250)
     });
     var sumHost = el('div');
     var sumCountTag = el('span', { class: 'muted' });
@@ -9791,7 +9804,7 @@
       });
       sumCountTag.textContent = fmtNum(aFiltered.length, 0) + ' of ' + fmtNum(allAgents.length, 0) + (saAllDates ? ' agent-days shown' : ' agents shown');
 
-      var aRowNodes = aFiltered.map(function (ag) {
+      var buildSumRow = function (ag) {
         var shiftTxt = (ag.spans && ag.spans.length > 1)
           ? ag.spans.map(function (sp) { return DT.fmtSecToHHMM(sp.start) + '–' + DT.fmtSecToHHMM(sp.end); }).join(', ')
           : DT.fmtSecToHHMM(ag.startSec) + '–' + DT.fmtSecToHHMM(ag.endSec);
@@ -9818,9 +9831,9 @@
           el('td', { class: 'num right', text: fmtDurHMS(ag.effectiveSec) }),
           el('td', { class: 'num right', text: ag.occupancy != null ? fmtPct(ag.occupancy) : '—' })
         ]);
-      });
+      };
 
-      var aExpRows = aFiltered.map(function (ag) {
+      var aExpRows = function () { return aFiltered.map(function (ag) {
         var shiftTxt = (ag.spans && ag.spans.length > 1)
           ? ag.spans.map(function (sp) { return DT.fmtSecToHHMM(sp.start) + '–' + DT.fmtSecToHHMM(sp.end); }).join(', ')
           : DT.fmtSecToHHMM(ag.startSec) + '–' + DT.fmtSecToHHMM(ag.endSec);
@@ -9835,7 +9848,7 @@
           fmtDurHMS(ag.effectiveSec),
           ag.occupancy != null ? Number((ag.occupancy * 100).toFixed(2)) : ''
         ];
-      });
+      }); };
 
       sumHost.appendChild(buildPagedTable({
         id: 'simagents-summary',
@@ -9846,7 +9859,8 @@
           { label: 'Break', cls: 'right' }, { label: 'Off-Phone', cls: 'right' }, { label: 'Idle', cls: 'right' },
           { label: 'Eff Time', cls: 'right' }, { label: 'Occupancy', cls: 'right' }
         ],
-        rowNodes: aRowNodes,
+        rows: aFiltered,
+        row: buildSumRow,
         exportRows: aExpRows,
         exportName: 'queuelab-simulated-agents-summary-' + (saAllDates ? 'all-dates' : sa.date),
         sheetName: 'Simulated Agents',
@@ -10065,7 +10079,7 @@
     }));
     var agCompInput = el('input', {
       type: 'text', placeholder: 'Filter Agent ID (e.g. A001)...', style: 'width:210px', value: scFilt.query,
-      oninput: function (e) { scFilt.query = e.target.value; renderComplianceTable(); }
+      oninput: debounce(function () { scFilt.query = agCompInput.value; renderComplianceTable(); }, 250)
     });
     var compCountTag = el('span', { class: 'muted' });
     var compTableHost = el('div');
@@ -10093,7 +10107,7 @@
         return true;
       });
       compCountTag.textContent = filtRows.length + ' of ' + compRows.length + ' agent-weeks';
-      var compRowNodes = filtRows.map(function (row) {
+      var buildCompRow = function (row) {
         var patCell = el('td', { class: 'num', text: row.pattern });
         attachTip(patCell, row.agentId + ' · ' + row.weekLabel + ' (' + row.weekStart + '..' + row.weekEnd + '): ' + row.detailText);
         var stCls = row.status === 'PASS' ? 'st-met' : 'st-miss';
@@ -10113,14 +10127,14 @@
           patCell,
           el('td', { class: 'right' }, [el('span', { class: stCls, text: row.status })])
         ]);
-      });
-      var compExpRows = filtRows.map(function (row) {
+      };
+      var compExpRows = function () { return filtRows.map(function (row) {
         return [
           row.weekLabel, row.weekStart + '..' + row.weekEnd, row.agentId, row.uploadedDays,
           row.simPreOff, row.uploadedOff, row.simPostOff, row.totalWeekOff, row.requiredOffDays,
           row.simWork, row.uploadedWork, row.totalWeekWork, row.pattern, row.status
         ];
-      });
+      }); };
       compTableHost.appendChild(buildPagedTable({
         id: 'weekly-off-compliance',
         headers: [
@@ -10134,7 +10148,8 @@
           'Week', 'Mon_Sun_Range', 'Agent_ID', 'Uploaded_Days', 'Sim_Pre_Off', 'Data_Off', 'Sim_Post_Off',
           'Total_Off', 'Required_Off', 'Sim_Work', 'Data_Work', 'Total_Work', 'Mon_Sun_Pattern', 'Status'
         ],
-        rowNodes: compRowNodes,
+        rows: filtRows,
+        row: buildCompRow,
         exportRows: compExpRows,
         exportName: 'queuelab-weekly-off-compliance',
         sheetName: 'Weekly Off Compliance',
@@ -10148,8 +10163,7 @@
     // Weekly Agent-Level Roster table (paginated + Excel export)
     var rHeaders = [{ label: 'Agent ID', cls: '' }, { label: 'Work / Off', cls: 'right' }].concat(r.days.map(function (d) { return { label: d.date.slice(5), cls: '' }; }));
     var rExpHeaders = ['Agent_ID', 'Work_Days', 'Off_Days'].concat(r.days.map(function (d) { return d.date; }));
-    var rExpRows = [];
-    var aRows = r.agentPool.map(function (ag) {
+    var rosterRow = function (ag) {
       var daysCell = el('td', { class: 'num right', text: ag.workDays.length + 'W / ' + ag.offDays.length + 'O' });
       var wMaxWk = r.weeklyMaxWorkDays != null ? r.weeklyMaxWorkDays : r.maxWorkDays;
       attachTip(daysCell, r.days.length > 7
@@ -10175,9 +10189,8 @@
           eRow.push(shStr + (brkTxt ? ' [' + brkTxt + ']' : ''));
         }
       });
-      rExpRows.push(eRow);
-      return el('tr', null, cells);
-    });
+      return { tr: el('tr', null, cells), exp: eRow };
+    };
     var rosterScopeTxt = r.days.length > 7
       ? (r.rosterHC + ' agents · ' + r.days.length + ' days (max ' + (r.weeklyMaxWorkDays != null ? r.weeklyMaxWorkDays : r.maxWorkDays) + ' work / ' + r.offDays + ' off per week)')
       : (r.rosterHC + ' agents · max ' + r.maxWorkDays + ' work / ' + r.offDays + ' off');
@@ -10192,8 +10205,9 @@
         id: 'weekly-roster',
         headers: rHeaders,
         exportHeaders: rExpHeaders,
-        rowNodes: aRows,
-        exportRows: rExpRows,
+        rows: r.agentPool,
+        row: function (ag) { return rosterRow(ag).tr; },
+        exportRows: function () { return r.agentPool.map(function (ag) { return rosterRow(ag).exp; }); },
         exportName: 'queuelab-weekly-roster',
         sheetName: 'Weekly Roster',
         defaultSize: 10,
