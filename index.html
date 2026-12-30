@@ -10821,6 +10821,10 @@
    * ========================================================================= */
   function exportResultsCSV() {
     if (STATE.evalRes && STATE.evalRes.hcBlocked) { showNotice('Export blocked: resolve DAILY_POOL HC ambiguity first.', 'err'); return; }
+    var csv = buildResultsCSV();
+    downloadText('queuelab-results.csv', DT.toCsv(csv.headers, csv.rows), 'text/csv;charset=utf-8');
+  }
+  function buildResultsCSV() {
     var rc = resultsContext(), s = rc.ctx.settings;
     var plan = buildResultsModel('PLAN', rc.ctx, null);
     var sim = rc.sim && !rc.sim.integrityError ? buildResultsModel('SIM', rc.ctx, rc.sim) : null;
@@ -10847,7 +10851,7 @@
       a.forEach(function (v, k) { row.push(v, b[k]); });
       return row;
     });
-    downloadText('queuelab-results.csv', DT.toCsv(headers, rows), 'text/csv;charset=utf-8');
+    return { headers: headers, rows: rows };
   }
   function exportStaffingCSV(days) {
     if (STATE.evalRes && STATE.evalRes.hcBlocked) { showNotice('Export blocked: resolve DAILY_POOL HC ambiguity first.', 'err'); return; }
@@ -11060,7 +11064,7 @@
     return { whileTyping: seen.join('|'), committed: shown };
   }
 
-  window.WFM_UI = { resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { buildResultsCSV: buildResultsCSV, resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -12153,6 +12157,122 @@
     var ui6a = window.WFM_UI.probeNumberBox('Adherence (%)', '95'), ui6b = window.WFM_UI.probeNumberBox('Adherence (%)', '150');
     var ui6 = ui6a.whileTyping + ' -> ' + ui6a.committed + ' ; ' + ui6b.whileTyping + ' -> ' + ui6b.committed;
     push('UI 06', 'Percent box (min 10, max 100) is not rewritten while typing and clamps on commit', '9|95 -> 95 ; 1|15|150 -> 100', ui6, 'exact', ui6 === '9|95 -> 95 ; 1|15|150 -> 100');
+
+    // ---- RES: Results tab (one source, stale runs, exports, heatmap, driver, replay, patience 0, warnings) ----
+    (function () {
+      var UI = window.WFM_UI, st = UI.state;
+      var res = function (id, desc, expected, fn) {
+        var got;
+        try { got = String(fn()); } catch (e) { got = 'ERROR ' + (e && e.message || e); }
+        push(id, desc, expected, got, 'exact', got === expected);
+      };
+      var close = function (a, b) { return (a == null && b == null) || (a != null && b != null && Math.abs(a - b) < 1e-9); };
+      var iv = function (o) {
+        return Object.assign({ startSec: 28800, label: '08:00', calls: 60, aht: 240, maxPatience: 120, shrinkage: 0, adherence: 1, absenteeism: 0, hc: 9, outboundVolume: 0, outboundAHT: 0 }, o || {});
+      };
+      var mk = function (over, ivOver) {
+        var s = Object.assign(UI.getDefaultSettings(), { hcMode: 'INTERVAL', autoBestOfN: false, replications: 3 }, over || {});
+        var days = [{ date: '2026-03-02', openSec: 28800, closeSec: 30600, override: {}, intervals: [iv(ivOver)] }];
+        return { s: s, days: days, ev: SC.evaluatePlan(days, s, null) };
+      };
+      var simOf = function (p, extra) { return D.runSimulation(p.ev.days, Object.assign({}, p.s, extra || {})); };
+      // Run fn with a temporary app state, then put everything back
+      var withState = function (vals, fn) {
+        var keys = ['evalRes', 'roster', 'simRes', 'simOutdated', 'resultsOutdated', 'settings', 'resultsSource', 'scenarioSimRes', 'dayInputs', 'selectedDayIdx', 'heatMetric'];
+        var keep = {};
+        keys.forEach(function (k) { keep[k] = st[k]; });
+        try {
+          Object.assign(st, { roster: null, scenarioSimRes: null, simOutdated: false, resultsOutdated: false, selectedDayIdx: 0, heatMetric: null }, vals);
+          return fn();
+        } finally { keys.forEach(function (k) { st[k] = keep[k]; }); }
+      };
+
+      res('RES 01', 'Simulated source: day, week, achievement C and effective agents come from the run; Plan from the plan', 'true,true,true,true,true', function () {
+        var p = mk(null, { hc: 7 }), sim = simOf(p);
+        var a = UI.buildResultsModel('SIM', { settings: p.s, evalRes: p.ev }, sim), b = UI.buildResultsModel('PLAN', { settings: p.s, evalRes: p.ev }, null);
+        var x = sim.daySummaries[0].intervals[0];
+        return [close(a.days[0].sl, sim.daySummaries[0].sl.mean) && close(a.week.sl, sim.overall.sl.mean), close(a.days[0].intervals[0].sl, x.sl) && close(a.days[0].intervals[0].effIn, x.effectiveInboundAgents),
+          x.effectiveInboundAgents > 0, a.ach.callWeighted.pct === (a.days[0].intervals[0].met ? 1 : 0), close(b.days[0].sl, p.ev.days[0].sl) && close(b.week.sl, p.ev.days[0].sl)].join(',');
+      });
+      res('RES 02', 'A stale run keeps its own T and plan; the Plan source takes no figures from it', 'SIM,true,20,true,PLAN,30,', function () {
+        var p = mk(), sim = simOf(p);
+        sim.run = { settings: p.s, evalRes: p.ev, reqHC: 9, rosterHC: 9 };
+        var now = mk({ targetSLSec: 30 });
+        return withState({ evalRes: now.ev, settings: now.s, simRes: sim, simOutdated: true, resultsSource: 'SIM' }, function () {
+          var a = UI.resultsContext('SIM'), b = UI.resultsContext('PLAN');
+          return [a.src, a.stale, a.ctx.settings.targetSLSec, a.ctx.evalRes === p.ev, b.src, b.ctx.settings.targetSLSec, b.sim].join(',');
+        });
+      });
+      res('RES 03', 'Results CSV carries _Sim and _Plan columns and settings; Sim is blank without a valid run', 'true,true,true,true', function () {
+        var p = mk(), sim = simOf(p);
+        sim.run = { settings: p.s, evalRes: p.ev };
+        var col = function (c, n) { return c.rows[0][c.headers.indexOf(n)]; };
+        var a = withState({ evalRes: p.ev, settings: p.s, simRes: sim, resultsSource: 'SIM' }, function () { return UI.buildResultsCSV(); });
+        var b = withState({ evalRes: p.ev, settings: p.s, simRes: null, resultsSource: 'PLAN' }, function () { return UI.buildResultsCSV(); });
+        return [col(a, 'SL_Sim') === sim.daySummaries[0].sl.mean.toFixed(4), col(a, 'SL_Plan') === p.ev.days[0].sl.toFixed(4),
+          col(a, 'Source') === 'SIM' && col(a, 'T_s') === 20 && col(a, 'SL_Def') === 'A', col(b, 'SL_Sim') === '' && col(b, 'SL_Plan') !== ''].join(',');
+      });
+      res('RES 04', 'SL heatmap stays available in Answer % mode, with an SL | Answer % | ASA selector', 'Interval Answer % Heatmap · Plan,3,Interval Service Level Heatmap (%) · Plan', function () {
+        var p = mk({ targetMode: 'ANSWER' });
+        return withState({ evalRes: p.ev, settings: p.s, simRes: null, dayInputs: p.days }, function () {
+          var view = document.getElementById('view-results');
+          var title = function () { return Array.prototype.map.call(view.querySelectorAll('.panel-title'), function (n) { return n.textContent; }).filter(function (t) { return /^Interval .*Heatmap/.test(t); })[0]; };
+          UI.switchView('results');
+          var first = title(), n = view.querySelectorAll('.heat-metric button').length;
+          view.querySelector('.heat-metric button[data-metric="SL"]').click();
+          var out = [first, n, title()].join(',');
+          UI.switchView('selftest');
+          return out;
+        });
+      });
+      res('RES 05', 'Primary Driver: fractional agents interpolated, gain on the target metric, understaffing first within 1 point', 'Insufficient staffing,true', function () {
+        var s = Object.assign(UI.getDefaultSettings(), { targetMode: 'ANSWER', targetAnswer: 0.99 });
+        var ev = function (c) { return K.evaluateModel({ model: s.model, agents: c, calls: 60, aht: 240, maxPatience: 120, targetSLSec: 20, shortAbandonSec: 5, intervalSec: 1800, slDef: 'A' }).answerPct; };
+        var mix = function (c) { var l = Math.floor(c); return ev(l) + (ev(l + 1) - ev(l)) * (c - l); };
+        var m = { answerPct: mix(8.9), sl: 0.5, asa: 30 };
+        var d = K.diagnoseMiss({ calls: 60, aht: 240, maxPatience: 120, shrinkage: 0, adherence: 1, targetMet: false, reqEffInbound: 11, metrics: m,
+          capacity: { scheduledHC: 8.9, effectiveInboundAgents: 8.9, outboundErlangs: 0 } }, s);
+        var staff = d.factors.filter(function (f) { return /staffing/.test(f.name); })[0];
+        return [d.primary, close(staff.gain, mix(8.9 + 1) - m.answerPct)].join(',');
+      });
+      res('RES 06', 'Live replay holds the whole day: end totals equal replication 1 (short abandons and SL included)', 'false,true', function () {
+        var s = Object.assign(UI.getDefaultSettings(), { hcMode: 'INTERVAL', replications: 1 });
+        var ivs = [];
+        for (var k = 0; k < 48; k++) ivs.push(iv({ startSec: k * 1800, label: String(k), calls: 60, maxPatience: k % 2 ? 4 : 60, hc: 7 }));
+        var day = { date: '2026-03-02', openSec: 0, closeSec: 86400, override: {}, intervals: ivs };
+        var sim = D.runSimulation(SC.evaluatePlan([day], s, null).days, s);
+        var log = sim.replay.log, m = sim.replay.metrics;
+        var r = UI.computeReplayState(log, log.events.length - 1, s);
+        return [log.truncated, r.offered === m.offered && r.answered === m.answered && r.abandoned === m.abandoned && r.shortAbandons === m.shortAbandons && m.shortAbandons > 0 && close(r.sl, m.sl)].join(',');
+      });
+      res('RES 07', 'Patience 0: plan and DES both count the lost calls as short abandons', 'true,1,1,1', function () {
+        var r = K.evaluateModel({ model: 'ERLANG_AMAX', agents: 7, calls: 60, aht: 240, maxPatience: 0, targetSLSec: 20, shortAbandonSec: 5, intervalSec: 1800, slDef: 'A' });
+        var sim = simOf(mk(null, { maxPatience: 0, hc: 7 }));
+        return [r.pShortAbn > 0 && close(r.pShortAbn, r.pAbandon), r.answerPct.toFixed(0), sim.overall.answerPct.mean.toFixed(0), r.sl.toFixed(0)].join(',');
+      });
+      res('RES 08', 'Patience warnings (below T, below short threshold, looks like minutes); an average column is not Max Patience', '3,true,-1,1', function () {
+        var w = UI.patienceWarnings([{ intervals: [iv({ maxPatience: 3 }), iv({ maxPatience: 2 }), iv({ maxPatience: 3 })] }], UI.getDefaultSettings());
+        var m = DT.autoMapColumns(['Date', 'Interval', 'Volume', 'AHT', 'Average Patience']);
+        var m2 = DT.autoMapColumns(['Mean patience', 'Date', 'Interval', 'Volume', 'AHT', 'Max patience']);
+        return [w.msgs.length, w.minutes, m.maxPatience, m2.maxPatience === 5 ? 1 : 0].join(',');
+      });
+      res('RES 09', 'Erlang C overload: no Answer % in the plan, interval not met, Answer target not satisfied by 1 agent', ',,false,0,true', function () {
+        var p = mk({ model: 'ERLANG_C', targetMode: 'ANSWER' }, { hc: 5 });
+        var d = p.ev.days[0];
+        var q = K.requiredStaffing({ model: 'ERLANG_C', calls: 60, aht: 240, targetMode: 'ANSWER', targetAnswer: 0.9, intervalSec: 1800 });
+        return [d.answerPct, d.intervals[0].metrics.answerPct, d.intervals[0].targetMet, d.intervalAchPct, q.reqAgents > 8].join(',');
+      });
+      res('RES 10', 'What-If simulated row shows a dash, not 0, without a baseline run', '—', function () {
+        var p = mk(), sim = simOf(p);
+        return withState({ evalRes: p.ev, settings: p.s, simRes: null, scenarioSimRes: sim, dayInputs: p.days }, function () {
+          UI.switchView('results');
+          var row = Array.prototype.filter.call(document.querySelectorAll('#view-results tbody tr'), function (tr) { return tr.cells[0].textContent === 'Simulated SL Mean'; })[0];
+          var out = row.cells[1].textContent;
+          UI.switchView('selftest');
+          return out;
+        });
+      });
+    })();
 
     return out;
   }
