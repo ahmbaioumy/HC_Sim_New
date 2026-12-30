@@ -2154,9 +2154,11 @@
 
   /* Build simple synthetic agents array from interval scheduledHC when no explicit roster is given */
   function synthesizeAgentsFromIntervals(intervals, ivSec) {
+    // On-floor agents = scheduled minus agents on break, matching the analytical capacity model
+    function onFloor(iv) { return Math.max(0, Math.round((iv.scheduledHC || 0) - (iv.breakAgents || 0))); }
     var peak = 0;
     for (var i = 0; i < intervals.length; i++) {
-      var hc = Math.max(0, Math.round(intervals[i].scheduledHC || 0));
+      var hc = onFloor(intervals[i]);
       if (hc > peak) peak = hc;
     }
     var agents = [];
@@ -2164,7 +2166,7 @@
       var spans = [];
       var inSpan = false, sStart = 0;
       for (var k = 0; k < intervals.length; k++) {
-        var active = a < Math.round(intervals[k].scheduledHC || 0);
+        var active = a < onFloor(intervals[k]);
         var t0 = intervals[k].startSec != null ? intervals[k].startSec : k * ivSec;
         if (active && !inSpan) { inSpan = true; sStart = t0; }
         else if (!active && inSpan) { inSpan = false; spans.push({ start: sStart, end: t0 }); }
@@ -2196,7 +2198,8 @@
     var applyShrinkAdh = simOpts.applyShrinkAdh !== false;
     var occCapEnabled = Boolean(simOpts.occCapEnabled);
     var occCap = simOpts.occCap != null ? K.clamp(Number(simOpts.occCap), 0.01, 1) : 0.85;
-    var offRng = mulberry32(hashSeed(simOpts.seed || 1, daySpec.dayIdx || 0, 777));
+    // Off-phone timing varies per replication (repIdx), otherwise confidence intervals are too narrow
+    var offRng = mulberry32(hashSeed(simOpts.seed || 1, daySpec.dayIdx || 0, 777 + (daySpec.repIdx || 0)));
     var occFpTolerance = 1e-9;
     var busyAccrualMult = (simOpts && simOpts._debugDoubleCountBusy) ? 2 : 1;
     function evaluateRawRealizedOccupancy(num, den, ctx) {
@@ -3119,7 +3122,10 @@
         var obStream = generateOutboundStream(day.intervals, dSeed, day.closeSec, ivSec, simOpts);
         var rec = (r === 0 && (d === 0 || day.date === simOpts.replayDate));
         var recCalls = (r === 0 && wantCallLogs);
-        var dm = simulateDay(Object.assign({}, day, { dayIdx: d }), simOpts, arrStream, obStream, rec, recCalls);
+        // Daily Planner targets apply to that day's simulated hit rate and SL threshold
+        var dayOpts = Object.assign({}, simOpts);
+        ['targetSL', 'targetSLSec', 'targetASA', 'targetAnswer'].forEach(function (tk) { if (day[tk] != null) dayOpts[tk] = day[tk]; });
+        var dm = simulateDay(Object.assign({}, day, { dayIdx: d, repIdx: r }), dayOpts, arrStream, obStream, rec, recCalls);
         if (dm.integrityError) {
           repIntegrityErr = true;
           if (simIntegrityDiagnostics.length < 20 && dm.integrityDiagnostics) {
@@ -3333,6 +3339,21 @@
  * ============================================================================ */
 (function (root) {
   'use strict';
+
+  /* True when the date falls on a weekday switched off in settings.businessDays (Mon..Sun) */
+  function isClosedDate(dateStr, settings) {
+    var bd = settings.businessDays;
+    if (!Array.isArray(bd) || bd.length !== 7 || !bd.some(Boolean)) return false;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
+    if (!m) return false;
+    return !bd[(new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay() + 6) % 7];
+  }
+
+  /* "Weekly HC override" replaces the uploaded daily HC (DAILY_POOL only); a Daily Planner HC still wins */
+  function weeklyHCOverride(settings) {
+    var v = Math.floor(Number(settings.weeklyRosterHCOverride));
+    return settings.hcMode !== 'INTERVAL' && isFinite(v) && v > 0 ? v : null;
+  }
 
   /* Build break rules inside a shift of [shiftStart, shiftEnd] (in seconds).
    * Returns explicit violations instead of silently dropping breaks. */
@@ -4001,6 +4022,8 @@
     var rawSupplied = dayModels.map(function (dm, idx) {
       if (dayBlocked[idx]) return 0; // Ambiguous DAILY_POOL day is strictly blocked (0 agents, never first-interval or avg)
       if (dm.hcOverride != null && isFinite(dm.hcOverride)) return Math.max(0, Math.floor(Number(dm.hcOverride)));
+      var wkOv = weeklyHCOverride(settings);
+      if (wkOv != null) return wkOv;
       if (dm.inputHC != null && isFinite(dm.inputHC)) return Math.max(0, Math.floor(Number(dm.inputHC)));
       if (settings.weeklyRosterHCOverride != null && settings.weeklyRosterHCOverride > 0) return Math.floor(Number(settings.weeklyRosterHCOverride));
       return null;
@@ -4821,9 +4844,19 @@
     for (var d = 0; d < dayInputs.length; d++) {
       var inp = dayInputs[d];
       var effDay = resolveOperatingDay(inp, settings);
+      var dayClosed = isClosedDate(inp.date, settings);
+      var closedCalls = 0;
       var effIntervals = effDay.intervals;
+      if (dayClosed) {
+        effIntervals = effIntervals.map(function (iv) {
+          closedCalls += Math.max(0, Number(iv.calls) || 0);
+          return Object.assign({}, iv, { calls: 0, outboundVolume: 0, hc: null });
+        });
+      }
       var rDay = roster && roster.days && roster.days[d] ? roster.days[d] : null;
       var ov = inp.override || {};
+      if (dayClosed) ov = Object.assign({}, ov, { hc: null, scheduledHC: null, offCount: null });
+      var intervalStaffed = false;
       var shrDay = ov.shrinkage != null ? ov.shrinkage : settings.shrinkage;
       var adhDay = ov.adherence != null ? ov.adherence : settings.adherence;
       var tSL = ov.targetSL != null ? ov.targetSL : settings.targetSL;
@@ -4843,7 +4876,7 @@
         }
       }
       distinctHCValues.sort(function (a, b) { return a - b; });
-      var dayHcAmbiguous = (hcMode === 'DAILY_POOL' && distinctHCValues.length > 1 && ov.hc == null && ov.scheduledHC == null);
+      var dayHcAmbiguous = (hcMode === 'DAILY_POOL' && distinctHCValues.length > 1 && ov.hc == null && ov.scheduledHC == null && weeklyHCOverride(settings) == null);
       var dayHcWarning = dayHcAmbiguous
         ? (inp.date + ': multiple distinct HC values (' + distinctHCValues.join(', ') + ') found under DAILY_POOL mode; switch to INTERVAL mode or set a Daily HC override.')
         : '';
@@ -4873,7 +4906,7 @@
           calls: calls, aht: aht, maxPatience: maxPat, avgPatience: avgPat,
           outboundErlangs: obE, intervalSec: ivSec
         }));
-        var reqEffIn = reqRes.status === 'OK' ? reqRes.reqAgents : null;
+        var reqEffIn = dayClosed ? 0 : (reqRes.status === 'OK' ? reqRes.reqAgents : null);
 
         // Scheduled HC: strictly block ambiguous DAILY_POOL days; otherwise override, INTERVAL iv.hc, roster, or input HC
         var schedHC = 0;
@@ -4883,9 +4916,11 @@
           brkAgents = 0;
         } else if (ov.scheduledHC != null) {
           schedHC = Number(ov.scheduledHC);
+          intervalStaffed = true;
           brkAgents = rDay ? Math.min(schedHC, rDay.breakAgents[i] || 0) : 0;
         } else if (hcMode === 'INTERVAL' && ov.hc == null && iv.hc != null && isFinite(Number(iv.hc))) {
           schedHC = Math.max(0, Number(iv.hc));
+          intervalStaffed = true;
           brkAgents = rDay ? Math.min(schedHC, rDay.breakAgents[i] || 0) : 0;
         } else if (rDay) {
           schedHC = rDay.scheduledHC[i] || 0;
@@ -4930,7 +4965,7 @@
           metrics = Object.assign({}, mHi, {
             agents: evalAgents,
             sl: lerpF(mLo.sl, mHi.sl),
-            asa: lerpF(mLo.asa, mHi.asa),
+            asa: (mLo.status === 'UNSTABLE') ? null : lerpF(mLo.asa, mHi.asa),
             pw: lerpF(mLo.pw, mHi.pw),
             pAnswer: lerpF(mLo.pAnswer, mHi.pAnswer),
             pAbandon: lerpF(mLo.pAbandon, mHi.pAbandon),
@@ -5070,7 +5105,9 @@
         shrinkage: shrDay,
         absenteeism: absDay,
         adherence: adhDay,
-        targetSL: tSL, targetASA: tASA, targetAnswer: tAns,
+        closed: dayClosed,
+        closedCalls: closedCalls,
+        targetSL: tSL, targetSLSec: tSLSec, targetASA: tASA, targetAnswer: tAns,
         offered: totOffered,
         outboundVolume: totOutbound,
         outboundAHT: totOutbound > 0 ? totOutHandle / totOutbound : 0,
@@ -5101,7 +5138,8 @@
         callWeightedAchPct: totOffered > 0 ? callsMetCount / totOffered : null,
         targetMet: dayMet,
         intervals: intervalsOut,
-        agents: rDay ? rDay.agents : []
+        // Interval-level HC has no per-agent shifts: leave empty so the DES builds agents from the same interval staffing
+        agents: rDay && !intervalStaffed ? rDay.agents : []
       });
     }
 
@@ -5147,7 +5185,11 @@
       var tAns = settings.targetAnswer != null ? settings.targetAnswer : 0.9;
       for (var sd = 0; sd < simRes.daySummaries.length; sd++) {
         var ds = simRes.daySummaries[sd];
-        if (ds.offered <= 0) continue;
+        if (!(ds.offered > 0)) continue;
+        var dt = evalRes.days[sd] || {};
+        tSL = dt.targetSL != null ? dt.targetSL : tSL;
+        tASA = dt.targetASA != null ? dt.targetASA : tASA;
+        tAns = dt.targetAnswer != null ? dt.targetAnswer : tAns;
         if (ds.hitRate < 0.5) simDaysFailed++;
         if (settings.targetMode === 'ANSWER') {
           if (ds.answerPct && ds.answerPct.mean != null && ds.answerPct.mean < tAns) {
@@ -5318,6 +5360,7 @@
     return evalDays.map(function (d, i) {
       var inp = dayInputs[i] || {};
       var dov = inp.override || {};
+      var closed = Boolean(d.closed);
       var hcSeen = {}, distinctHC = [];
       if (inp.intervals) {
         for (var j = 0; j < inp.intervals.length; j++) {
@@ -5329,7 +5372,7 @@
         }
       }
       distinctHC.sort(function (a, b) { return a - b; });
-      var hcAmbiguous = (hcMode === 'DAILY_POOL' && distinctHC.length > 1 && dov.hc == null);
+      var hcAmbiguous = (hcMode === 'DAILY_POOL' && distinctHC.length > 1 && dov.hc == null && !closed && weeklyHCOverride(settings) == null);
       var hcWarning = hcAmbiguous
         ? (d.date + ': multiple distinct HC values (' + distinctHC.join(', ') + ') found under DAILY_POOL mode; switch to INTERVAL mode or set a Daily HC override.')
         : '';
@@ -5348,8 +5391,8 @@
         distinctHCValues: distinctHC,
         hcAmbiguous: hcAmbiguous,
         hcWarning: hcWarning,
-        hcOverride: dov.hc != null ? dov.hc : null,
-        offOverride: dov.offCount != null ? dov.offCount : null
+        hcOverride: !closed && dov.hc != null ? dov.hc : null,
+        offOverride: !closed && dov.offCount != null ? dov.offCount : null
       };
     });
   }
@@ -5368,7 +5411,26 @@
     };
   }
 
+  /* Refresh required-HC figures on an existing roster without touching anyone's shifts */
+  function syncRequirements(roster, dayInputs, settings) {
+    var fresh = buildPlan(dayInputs, settings).roster;
+    roster.reqWeeklyHC = fresh.reqWeeklyHC;
+    roster.days.forEach(function (d, i) {
+      var f = fresh.days[i];
+      if (!f || f.reqCurve.length !== d.scheduledHC.length) return;
+      d.reqCurve = f.reqCurve.slice();
+      d.reqDailyHC = f.reqDailyHC;
+      d.targetDailyHC = f.targetDailyHC;
+      d.gapDaily = d.hcBlocked ? null : d.agents.length - f.reqDailyHC;
+      d.shortfallIntervals = d.reqCurve.reduce(function (n, q, k) { return n + (d.scheduledHC[k] - d.breakAgents[k] < q - 0.05 ? 1 : 0); }, 0);
+    });
+    roster.shortfallTotal = roster.days.reduce(function (n, d) { return n + d.shortfallIntervals; }, 0);
+    return roster;
+  }
+
   root.WFM_SCHED = {
+    isClosedDate: isClosedDate,
+    syncRequirements: syncRequirements,
     buildBreakTemplates: buildBreakTemplates,
     allocateBreaksForAgent: allocateBreaksForAgent,
     coverageFromAgents: coverageFromAgents,
@@ -5610,14 +5672,14 @@
     return val;
   }
 
-  /* Percentage normalization: "18%", "18" (>1), "0.18" -> fraction 0..1 */
+  /* Percentage normalization: "18%", "18" (>=1, so "1" = 1%), "0.18" -> fraction 0..1 */
   function parsePct(raw) {
     var v = String(raw || '').trim();
     if (v === '') return null;
     var hasPct = v.indexOf('%') >= 0;
     var num = parseFloat(v.replace(/%/g, '').replace(/,/g, ''));
     if (!isFinite(num) || num < 0) return null;
-    if (hasPct || num > 1) return num / 100;
+    if (hasPct || num >= 1) return num / 100;
     return num;
   }
 
@@ -6423,8 +6485,7 @@
       STATE.activeWorker = null;
     }
     STATE.cancelFlag = false;
-    var prog = document.getElementById('sim-progress');
-    if (prog) prog.classList.add('hidden');
+    setProgressUI(false);
     stopReplayTimer();
     LIVE_UI = null;
     STATE.rawCSV = '';
@@ -6485,6 +6546,7 @@
       STATE.evalRes = built.evalRes;
       if (!STATE.baselineRoster) STATE.baselineRoster = JSON.parse(JSON.stringify(STATE.roster));
     } else {
+      SC.syncRequirements(STATE.roster, STATE.dayInputs, STATE.settings);
       STATE.evalRes = SC.evaluatePlan(STATE.dayInputs, STATE.settings, STATE.roster);
     }
     if (STATE.hasInitialBoot && reason !== false) {
@@ -6647,13 +6709,15 @@
     return container;
   }
 
-  /* Web Worker via Blob (reuses exact script text of mod-kernel, mod-des, mod-sched)
+  /* Web Worker via Blob (reuses exact script text of mod-kernel, mod-des, mod-data, mod-sched)
    * with seamless chunked fallback if file:// or CSP blocks Blob Workers. */
   function buildWorkerSource() {
     var kSrc = document.getElementById('mod-kernel').textContent;
     var dSrc = document.getElementById('mod-des').textContent;
     var sSrc = document.getElementById('mod-sched').textContent;
-    return kSrc + '\n' + dSrc + '\n' + sSrc + '\n' +
+    // mod-data is required too: the scheduler uses its time parser for custom opening/closing hours
+    var tSrc = document.getElementById('mod-data').textContent;
+    return kSrc + '\n' + dSrc + '\n' + tSrc + '\n' + sSrc + '\n' +
       'self.onmessage = function(e) {\n' +
       '  var m = e.data;\n' +
       '  try {\n' +
@@ -6773,13 +6837,14 @@
         return {
           date: d.date, openSec: d.openSec, closeSec: d.closeSec,
           agents: d.agents,
+          targetSL: d.targetSL, targetSLSec: d.targetSLSec, targetASA: d.targetASA, targetAnswer: d.targetAnswer,
           intervals: d.intervals.map(function (iv) {
             return {
               startSec: iv.startSec, calls: iv.calls, aht: iv.aht,
               maxPatience: iv.maxPatience, avgPatience: iv.avgPatience,
               outboundVolume: iv.outboundVolume, outboundAHT: iv.outboundAHT,
               shrinkage: iv.shrinkage, absenteeism: iv.absenteeism, adherence: iv.adherence,
-              scheduledHC: iv.scheduledHC
+              scheduledHC: iv.scheduledHC, breakAgents: iv.breakAgents
             };
           })
         };
@@ -6900,6 +6965,7 @@
           return Object.assign({}, iv, {
             calls: Math.max(0, iv.calls * (1 + sc.volPct / 100)),
             aht: Math.max(0, iv.aht * (1 + sc.ahtPct / 100)),
+            avgPatience: iv.avgPatience != null ? Math.max(0, iv.avgPatience * sc.patMult) : iv.avgPatience,
             maxPatience: Math.max(0, (iv.maxPatience != null ? iv.maxPatience : STATE.settings.defaultMaxPatience) * sc.patMult),
             outboundVolume: Math.max(0, (iv.outboundVolume || 0) * sc.obMult),
             shrinkage: iv.shrinkage != null ? K.clamp(iv.shrinkage + sc.shrPP / 100, 0, 0.95) : null,
@@ -6912,17 +6978,31 @@
   function buildScenarioEval() {
     var sDays = buildScenarioDays();
     var sSet = buildScenarioSettings();
-    var scRoster = STATE.roster;
-    if (STATE.scenario.hcDelta !== 0 && STATE.roster) {
-      // Shift every day's scheduledHC cleanly by delta using adjusted synthetic pool
-      scRoster = JSON.parse(JSON.stringify(STATE.roster));
-      for (var d = 0; d < scRoster.days.length; d++) {
-        var dd = scRoster.days[d];
-        for (var i = 0; i < dd.scheduledHC.length; i++) {
-          dd.scheduledHC[i] = Math.max(0, dd.scheduledHC[i] + STATE.scenario.hcDelta);
-        }
-      }
+    if (!STATE.roster) return SC.evaluatePlan(sDays, sSet, null);
+    var delta = STATE.scenario.hcDelta;
+    var scRoster;
+    if (delta !== 0) {
+      // HC delta = roster headcount. Rebuild real shifts (on baseline demand) so the plan and the DES use the same agents.
+      var bump = function (v) { return Math.max(0, Number(v) + delta); };
+      var addHC = function (days) {
+        days.forEach(function (d) {
+          if (d.override && d.override.hc != null) d.override.hc = bump(d.override.hc);
+          d.intervals.forEach(function (iv) { if (iv.hc != null) iv.hc = bump(iv.hc); });
+        });
+      };
+      var rDays = cloneDays(STATE.dayInputs);
+      addHC(rDays);
+      addHC(sDays);
+      var rSet = Object.assign({}, STATE.settings);
+      if (rSet.weeklyRosterHCOverride > 0) rSet.weeklyRosterHCOverride = bump(rSet.weeklyRosterHCOverride);
+      else if (STATE.roster.hcAssumed) rSet.weeklyRosterHCOverride = bump(STATE.roster.rosterHC);
+      sSet.weeklyRosterHCOverride = rSet.weeklyRosterHCOverride;
+      scRoster = SC.buildPlan(rDays, rSet).roster;
+    } else {
+      scRoster = cloneDays(STATE.roster);
     }
+    // Required HC must reflect the scenario's volume, AHT, shrinkage and patience
+    SC.syncRequirements(scRoster, sDays, sSet);
     return SC.evaluatePlan(sDays, sSet, scRoster);
   }
 
@@ -7364,6 +7444,12 @@
       ? el('div', { class: 'notice notice-warn', text: STATE.modelValidation.errors[0].reason })
       : null;
 
+    var ivTotal = 0, ivCsvShr = 0;
+    STATE.dayInputs.forEach(function (d) { d.intervals.forEach(function (iv) { ivTotal++; if (iv.shrinkage != null) ivCsvShr++; }); });
+    var shrHint = ivCsvShr === 0
+      ? 'Vacation/sick/training only. Breaks separate.'
+      : 'Fallback only: the CSV sets shrinkage on ' + ivCsvShr + ' of ' + ivTotal + ' intervals and takes priority. Use Daily Planner to override it.';
+
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('h2', { class: 'panel-title', text: 'Analytical & Service Level Settings' }),
@@ -7410,7 +7496,7 @@
       el('div', { class: 'grid grid-4' }, [
         numField('Occupancy cap (%)', 'occCap', 100, 1, s.occCapEnabled ? 'Checked on total offered occupancy.' : 'Disabled — enable max occupancy cap above.', 10, 100, !s.occCapEnabled),
         numField('Minimum staffing (agents)', 'minStaff', null, 1, s.minStaffEnabled ? 'Applied even on 0-volume intervals.' : 'Disabled — enable minimum staffing floor above.', 0, 500, !s.minStaffEnabled),
-        numField('Shrinkage % (excl. brk)', 'shrinkage', 100, 0.5, 'Vacation/sick/training only. Breaks separate.', 0, 90),
+        numField('Shrinkage % (excl. brk)', 'shrinkage', 100, 0.5, shrHint, 0, 90),
         numField('Adherence (%)', 'adherence', 100, 0.5, 'Separate multiplier from shrinkage.', 10, 100),
         numField('Default max patience (s)', 'defaultMaxPatience', null, 5, 'Fallback if omitted in upload (A-Max only).', 0, 3600),
         selField('HC interpretation mode', 'hcMode', [
@@ -7530,7 +7616,7 @@
       el('div', { class: 'grid grid-4' }, [
         numField('Productive hours / shift', 'productiveHours', null, 0.5, null, 2, 12),
         numField('Weekly off days', 'weeklyOffDays', null, 1, 'Max work days W = min(7 − off, open days).', 0, 6),
-        numField('Weekly HC override (0 = auto)', 'weeklyRosterHCOverride', null, 1, null, 0, 1000),
+        numField('Weekly HC override (0 = auto)', 'weeklyRosterHCOverride', null, 1, 'Replaces the CSV HC every day (daily pool mode). Daily Planner HC still wins.', 0, 1000),
         breakCountField
       ].concat(breakDurFields)),
       bDaysRow,
@@ -7878,6 +7964,11 @@
       ]));
     }
 
+    var closedDays = days.filter(function (d) { return d.closed && d.closedCalls > 0; });
+    if (closedDays.length > 0) {
+      root.appendChild(el('div', { class: 'notice notice-warn', text: closedDays.length + ' closed business day(s) have no staff, and their ' + fmtNum(closedDays.reduce(function (n, d) { return n + d.closedCalls; }, 0), 0) + ' uploaded calls are excluded: ' + closedDays.map(function (d) { return d.date; }).join(', ') + '.' }));
+    }
+
     var useSim = !!sim && !STATE.simOutdated && !isHcBlocked;
     var hasIntegrityError = Boolean(useSim && sim.integrityError);
     if (hasIntegrityError) {
@@ -7947,7 +8038,7 @@
       el('div', { class: 'ach-cell' }, [
         el('div', { class: 'kpi-label' }, ['A. Daily Target Achievement', el('span', { class: isHcBlocked ? 'st-miss' : (ach.dailyTargetAchievement.pct >= 0.8 ? 'st-met' : 'st-miss'), text: isHcBlocked ? 'BLOCKED' : (ach.dailyTargetAchievement.met + '/' + ach.dailyTargetAchievement.total + ' days') })]),
         el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : fmtPct(ach.dailyTargetAchievement.pct) }),
-        el('div', { class: 'kpi-sub', text: 'Did the daily total meet ' + (s.targetMode === 'ANSWER' ? 'Answer %' : 'SL & ASA') + '?' })
+        el('div', { class: 'kpi-sub', text: 'Analytical plan: did the daily total meet ' + (s.targetMode === 'ANSWER' ? 'Answer %' : 'SL & ASA') + '?' })
       ]),
       el('div', { class: 'ach-cell' }, [
         el('div', { class: 'kpi-label' }, ['B. Interval Achievement', el('span', { class: 'muted num', text: isHcBlocked ? 'BLOCKED' : (ach.intervalAchievement.missed + ' missed') })]),
@@ -8057,8 +8148,12 @@
       var asaShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.asa.mean : d.asa;
       var ansShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.answerPct.mean : d.answerPct;
       var occShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.totalOccupancy.mean : d.totalOccupancy;
+      // Status follows the figures shown in the row: simulated means when available, otherwise the analytical plan
+      var showSim = Boolean(sm && !STATE.simOutdated && !d.hcBlocked);
+      var rowMet = d.closed ? true : (showSim ? (!sm.integrityError && K.meetsTarget({ sl: slShow, asa: asaShow, answerPct: ansShow }, { targetMode: s.targetMode, targetSL: d.targetSL, targetASA: d.targetASA, targetAnswer: d.targetAnswer })) : d.targetMet);
+      var rowStatus = d.closed ? 'CLOSED' : (rowMet ? 'MET' : 'MISS');
       var firstMiss = d.intervals.find(function (x) { return !x.targetMet && x.diagnosis; });
-      var driverTxt = d.hcBlocked ? 'HC ambiguous (DAILY_POOL)' : (d.targetMet ? '—' : (firstMiss ? firstMiss.diagnosis.primary : 'Insufficient staffing'));
+      var driverTxt = d.hcBlocked ? 'HC ambiguous (DAILY_POOL)' : (d.closed ? 'Closed day' : (rowMet ? '—' : (firstMiss ? firstMiss.diagnosis.primary : 'Insufficient staffing')));
       var obHasData = (d.outboundVolume || 0) > 0 && (d.outboundHours || 0) > 0;
       var obAhtVal = obHasData ? (d.outboundAHT != null ? d.outboundAHT : (d.outboundHours * 3600 / d.outboundVolume)) : 0;
       var obHandledShow = (sm && !STATE.simOutdated && obHasData) ? sm.outboundCalls : null;
@@ -8084,13 +8179,13 @@
         asaShow != null ? Number(asaShow.toFixed(2)) : '',
         ansShow != null ? Number((ansShow * 100).toFixed(2)) : '',
         occShow != null ? Number((occShow * 100).toFixed(2)) : '',
-        (d.hcBlocked ? 'BLOCKED' : (d.targetMet ? 'MET' : 'MISS')) + ' (' + fmtPct(d.callWeightedAchPct, 0) + ')',
+        d.hcBlocked ? 'BLOCKED' : (rowStatus + (d.closed ? '' : ' (' + fmtPct(d.callWeightedAchPct, 0) + ')')),
         driverTxt,
         d.outboundVolume || 0, Number(obAhtVal.toFixed(1)), Number((d.outboundHours || 0).toFixed(2)),
         obSimOffShow != null ? Number(obSimOffShow.toFixed(1)) : '',
         obHandledShow != null ? Number(obHandledShow.toFixed(1)) : ''
       ]);
-      var tr = el('tr', { class: d.targetMet ? '' : 'row-miss' }, [
+      var tr = el('tr', { class: rowMet && !d.hcBlocked ? '' : 'row-miss' }, [
         el('td', { class: 'num', text: d.date }),
         el('td', { class: 'num right', text: fmtNum(d.offered, 0), title: 'Uploaded CSV inbound volume.' }),
         el('td', { class: 'num right', text: ibSimOffShow != null ? fmtNum(ibSimOffShow, 0) : '—', title: 'Simulated mean inbound offered (' + (sim && sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ').' }),
@@ -8105,7 +8200,7 @@
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtSec(asaShow) }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(ansShow) }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(occShow) }),
-        el('td', { class: 'right' }, [el('span', { class: d.targetMet ? 'st-met' : 'st-miss', text: d.hcBlocked ? 'BLOCKED' : ((d.targetMet ? 'MET' : 'MISS') + ' · ' + fmtPct(d.callWeightedAchPct, 0)) })]),
+        el('td', { class: 'right' }, [el('span', { class: d.closed ? 'muted' : (rowMet && !d.hcBlocked ? 'st-met' : 'st-miss'), title: 'MET/MISS follows the ' + (showSim ? 'simulated' : 'analytical') + ' figures in this row. The % is the analytical call-weighted achievement.', text: d.hcBlocked ? 'BLOCKED' : (rowStatus + (d.closed ? '' : ' · ' + fmtPct(d.callWeightedAchPct, 0))) })]),
         el('td', { class: 'muted', text: driverTxt }),
         el('td', { class: 'num right', text: fmtNum(d.outboundVolume || 0, 0), title: 'Uploaded CSV outbound volume.' }),
         el('td', { class: 'num right', text: obHasData ? fmtSec(obAhtVal, 0) : '—' }),
@@ -9513,7 +9608,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, VBA 01–12)' }),
+          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, VBA 01–12)' }),
           el('p', { class: 'panel-sub', text: 'Every test executes live kernel, DES, roster, scheduler, and VBA reference port functions. No hardcoded results.' })
         ]),
         el('button', { class: 'btn btn-primary btn-sm', onclick: function () {
@@ -9732,6 +9827,35 @@
   document.getElementById('btn-notice-close').addEventListener('click', function () {
     document.getElementById('global-notice').classList.add('hidden');
   });
+  /* Copy only known, valid settings from an imported file; returns the names of rejected keys */
+  function applyImportedSettings(src) {
+    var ranges = {
+      targetSL: [0.01, 0.999], targetSLSec: [0, 600], targetASA: [0.5, 600], targetAnswer: [0.01, 0.999], shortAbandonSec: [0, 600],
+      occCap: [0.1, 1], minStaff: [0, 500], intervalSec: [1800, 1800], shrinkage: [0, 0.9], absenteeism: [0, 0.95], adherence: [0.1, 1],
+      defaultMaxPatience: [0, 3600], productiveHours: [0.5, 12], shortBreak1Min: [0, 120], lunchMin: [0, 120], shortBreak2Min: [0, 120],
+      weeklyOffDays: [0, 6], weeklyRosterHCOverride: [0, 1000], replications: [1, 500], seed: [1, 999999999], lognormalCV: [0.1, 3],
+      drainSec: [0, 14400], bestOfNCount: [2, 500], bestOfNTopK: [2, 5]
+    };
+    var enums = {
+      model: ['ERLANG_AMAX', 'ERLANG_A', 'ERLANG_C', 'ERLANG_B'], slDef: ['A', 'B', 'C', 'D'], targetMode: ['SLA_ASA', 'SLA', 'ASA', 'ANSWER'],
+      hcMode: ['DAILY_POOL', 'INTERVAL'], arrivalMode: ['poisson', 'exact'], distribution: ['exponential', 'lognormal']
+    };
+    var defaults = getDefaultSettings();
+    var rejected = [];
+    Object.keys(src).forEach(function (k) {
+      var v = src[k], ok = false;
+      if (ranges[k]) ok = typeof v === 'number' && isFinite(v) && v >= ranges[k][0] && v <= ranges[k][1];
+      else if (enums[k]) ok = enums[k].indexOf(v) >= 0;
+      else if (k === 'breaks') ok = Array.isArray(v) && v.length <= 6 && v.every(function (b) { return b && typeof b.min === 'number' && b.min >= 0 && b.min <= 120; });
+      else if (k === 'businessDays') ok = Array.isArray(v) && v.length === 7;
+      else if (k === 'openTime' || k === 'closeTime') ok = v === '' || (typeof v === 'string' && DT.parseTimeSec(v, k === 'closeTime') != null);
+      else if (typeof defaults[k] === 'boolean') ok = typeof v === 'boolean';
+      if (ok) STATE.settings[k] = v;
+      else rejected.push(k);
+    });
+    return rejected;
+  }
+
   var cfgInput = document.getElementById('config-json-input');
   document.getElementById('btn-side-import-config').addEventListener('click', function () {
     cfgInput.click();
@@ -9742,7 +9866,7 @@
     r.onload = function (ev) {
       try {
         var cfg = JSON.parse(String(ev.target.result || '{}'));
-        if (cfg.settings) Object.assign(STATE.settings, cfg.settings);
+        var rejected = cfg.settings ? applyImportedSettings(cfg.settings) : [];
         STATE.settings.paidBreaks = true;
         if (cfg.dayInputs && Array.isArray(cfg.dayInputs)) {
           STATE.dayInputs = cfg.dayInputs;
@@ -9750,7 +9874,8 @@
           STATE.roster = null; STATE.baselineRoster = null;
           recomputePlan(true);
         }
-        showNotice('Configuration JSON imported successfully.', 'ok');
+        if (rejected.length > 0) showNotice('Configuration imported, but invalid values were ignored: ' + rejected.join(', ') + '.', 'warn');
+        else showNotice('Configuration JSON imported successfully.', 'ok');
         renderActiveView();
       } catch (err) {
         showNotice('Invalid JSON configuration file: ' + (err.message || err), 'err');
@@ -9766,7 +9891,7 @@
     resetAllAppState();
   });
 
-  window.WFM_UI = { state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -10613,6 +10738,68 @@
         r.days[0].offCount === 5;
     });
     push('AUDIT 22', 'Best-of-N preserves original HC, hcAssumed=false, and Daily Planner offCount override', 'HC=' + bn22Plan.roster.rosterHC + ', off0=5', 'allMatch=' + bn22AllMatch + ', unique=' + bn22Res.uniqueCount, 'exact', bn22AllMatch && bn22Res.uniqueCount >= 1);
+
+    // ---- FIX 01-10: regression tests for the December 2026 audit findings ----
+    var fxLoad = function () { return JSON.parse(JSON.stringify(smpIng.dayInputs)); };
+    var fxSet = {
+      model: 'ERLANG_AMAX', slDef: 'A', targetMode: 'SLA_ASA', targetSL: 0.8, targetSLSec: 20, targetASA: 20, targetAnswer: 0.9,
+      shortAbandonSec: 5, intervalSec: 1800, hcMode: 'DAILY_POOL', shrinkage: 0.12, absenteeism: 0.05, adherence: 0.92,
+      defaultMaxPatience: 180, productiveHours: 7.5, breaks: [{ name: 'Break 1', min: 15 }, { name: 'Lunch', min: 30 }, { name: 'Break 2', min: 15 }],
+      weeklyOffDays: 2, businessDays: [true, true, true, true, true, true, true], weeklyRosterHCOverride: 0, replications: 10, seed: 202601, maxLogEvents: 10
+    };
+    var fxWith = function (o) { return Object.assign({}, fxSet, o); };
+    var fxBase = SC.buildPlan(fxLoad(), fxSet);
+
+    var fxSrc = window.WFM_UI.buildWorkerSource();
+    push('FIX 01', 'Best-of-N worker includes the time parser used for custom hours', 'true', String(fxSrc.indexOf('root.WFM_DATA = ') >= 0), 'exact', fxSrc.indexOf('root.WFM_DATA = ') >= 0);
+
+    var fxSt = window.WFM_UI.state;
+    var fxKeep = { dayInputs: fxSt.dayInputs, settings: fxSt.settings, roster: fxSt.roster, scenario: fxSt.scenario };
+    var fxHc, fxVol;
+    try {
+      fxSt.dayInputs = fxLoad(); fxSt.settings = fxWith({}); fxSt.roster = JSON.parse(JSON.stringify(fxBase.roster));
+      fxSt.scenario = { volPct: 0, ahtPct: 0, shrPP: 0, adhOverride: null, hcDelta: 5, patMult: 1, obMult: 1 };
+      fxHc = window.WFM_UI.buildScenarioEval();
+      fxSt.scenario = { volPct: 20, ahtPct: 10, shrPP: 0, adhOverride: null, hcDelta: 0, patMult: 1, obMult: 1 };
+      fxVol = window.WFM_UI.buildScenarioEval();
+    } finally { Object.assign(fxSt, fxKeep); }
+    var fxAg = function (e) { return e.days.reduce(function (n, d) { return n + d.agents.length; }, 0); };
+    var fxReq = function (e) { return e.days.reduce(function (n, d) { return n + d.dailyReqHC; }, 0); };
+    push('FIX 02', 'What-If HC +5 (2 off days) adds 25 real agent-days to the DES input', '25', String(fxAg(fxHc) - fxAg(fxBase.evalRes)), 'exact', fxAg(fxHc) - fxAg(fxBase.evalRes) === 25);
+    push('FIX 03', 'What-If +20% volume, +10% AHT raises Required HC', '> ' + fxReq(fxBase.evalRes), String(fxReq(fxVol)), 'exact', fxReq(fxVol) > fxReq(fxBase.evalRes));
+
+    var fxIvDays = fxLoad();
+    fxIvDays.forEach(function (d) { d.intervals.forEach(function (iv, i) { iv.hc = 30 + (i % 2); }); });
+    var fxIv = SC.buildPlan(fxIvDays, fxWith({ hcMode: 'INTERVAL' }));
+    var fxIvSim = D.runSimulation(fxIv.evalRes.days, fxWith({ hcMode: 'INTERVAL' }));
+    var fxIvGap = Math.abs(fxIvSim.daySummaries[0].sl.mean - fxIv.evalRes.days[0].sl);
+    push('FIX 04', 'INTERVAL HC mode: DES staffs the same interval HC as the plan', '|SL diff| <= 0.05', f(fxIvGap, 3), '0.05', fxIvGap <= 0.05);
+
+    var fxOv = SC.buildPlan(fxLoad(), fxWith({ weeklyRosterHCOverride: 45 })).roster.rosterHC;
+    push('FIX 05', 'Weekly HC override replaces CSV HC', '45', String(fxOv), 'exact', fxOv === 45);
+
+    var fxPlDays = fxLoad();
+    fxPlDays.forEach(function (d) { d.override = { shrinkage: 0.35, targetSL: 0.95 }; });
+    var fxSync = SC.syncRequirements(JSON.parse(JSON.stringify(fxBase.roster)), fxPlDays, fxSet).reqWeeklyHC;
+    var fxFull = SC.buildPlan(fxPlDays, fxSet).roster.reqWeeklyHC;
+    push('FIX 06', 'Planner shrinkage/SL edits refresh Required HC', String(fxFull), String(fxSync), 'exact', fxSync === fxFull && fxSync > fxBase.roster.reqWeeklyHC);
+
+    var fxTgDays = fxLoad();
+    fxTgDays[0].override = { targetSL: 0.999 };
+    var fxTg = D.runSimulation(SC.buildPlan(fxTgDays, fxSet).evalRes.days, fxSet).daySummaries;
+    push('FIX 07', 'Daily SL target reaches the DES hit rate', 'day 1 = 0, day 2 > 0', fxTg[0].hitRate + ', ' + fxTg[1].hitRate, 'exact', fxTg[0].hitRate === 0 && fxTg[1].hitRate > 0);
+
+    var fxCl = SC.buildPlan(fxLoad(), fxWith({ businessDays: [true, true, true, true, true, false, false], minStaffEnabled: true, minStaff: 2 }));
+    var fxClN = fxCl.evalRes.days.map(function (d) { return d.agents.length; });
+    push('FIX 08', 'Closed business days get no staff and no demand', 'Sat=0, Sun=0', 'Sat=' + fxClN[5] + ', Sun=' + fxClN[6], 'exact', fxClN[5] === 0 && fxClN[6] === 0 && fxClN[0] > 0 && fxCl.evalRes.days[5].offered === 0 && fxCl.roster.days[5].reqDailyHC === 0);
+
+    var fxOff = [0, 1].map(function (r) {
+      return D.simulateDay(Object.assign({}, fxBase.evalRes.days[0], { dayIdx: 0, repIdx: r }), fxWith({ maxLogEvents: 1000000 }), [], [], false, true)
+        .agentTimeline.filter(function (e) { return e.stateCode === 'OFF_PHONE'; }).map(function (e) { return Math.round(e.fromSec); }).join();
+    });
+    push('FIX 09', 'Off-phone timing differs between replications', 'different', fxOff[0] === fxOff[1] ? 'same' : 'different', 'exact', fxOff[0] !== fxOff[1]);
+
+    push('FIX 10', 'Percent parsing: "1" = 1%, "0.12" = 12%', '0.01, 0.12', DT.parsePct('1') + ', ' + DT.parsePct('0.12'), 'exact', DT.parsePct('1') === 0.01 && DT.parsePct('0.12') === 0.12);
 
     return out;
   }
