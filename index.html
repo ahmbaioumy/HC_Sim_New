@@ -2028,6 +2028,7 @@
     OUTBOUND_END: 2,
     CARRY_END: 2,
     MIDNIGHT: 0.5,
+    CAP_RELEASE: 5.5, // after shift ends/starts and breaks due at the same instant
     OFFPHONE_END: 2,
     BREAK_END: 3,
     SHIFT_START: 4,
@@ -2287,7 +2288,7 @@
         released: false,
         onlyNextDay: false,
         worked: false,
-        capLoggedBase: 0,
+        capAvailBase: 0,
         capBusyBase: 0,
         currentCall: null,
         currentOutbound: null,
@@ -2650,40 +2651,43 @@
       }
     }
 
-    function getAgentLoggedSec(ag, t) {
-      var cur = ag.totalLoggedSec;
-      if (ag.state !== 'OFF_SHIFT' && t > ag.lastStateChange) cur += (t - ag.lastStateChange);
-      return cur;
-    }
-
     function getAgentBusySec(ag, t) {
       var cur = ag.inboundBusySec + ag.outboundBusySec;
       if ((ag.state === 'ON_CALL' || ag.state === 'OUTBOUND') && t > ag.lastStateChange) cur += (t - ag.lastStateChange);
       return cur;
     }
 
+    /* Time the agent could take work: busy + idle, including the open segment (no breaks or off-phone) */
+    function getAgentAvailSec(ag, t) {
+      var cur = ag.inboundBusySec + ag.outboundBusySec + ag.idleSec;
+      if ((ag.state === 'IDLE' || ag.state === 'ON_CALL' || ag.state === 'OUTBOUND') && t > ag.lastStateChange) cur += (t - ag.lastStateChange);
+      return cur;
+    }
+
     /* The occupancy cap is a daily budget: after a continuing midnight it restarts at 00:00, as in the next day's own run */
     function rebaseCapAtMidnight() {
       agents.forEach(function (ag) {
-        ag.capLoggedBase = getAgentLoggedSec(ag, closeSec);
+        ag.capAvailBase = getAgentAvailSec(ag, closeSec);
         ag.capBusyBase = getAgentBusySec(ag, closeSec);
       });
     }
 
+    /* Cap = the on-screen occupancy, busy / (busy + idle), checked before taking new work (30 min warm-up floor) */
     function agentCanTakeCall(ag, t) {
       if (!occCapEnabled) return true;
-      var logged = getAgentLoggedSec(ag, t) - ag.capLoggedBase;
+      var avail = getAgentAvailSec(ag, t) - ag.capAvailBase;
       var busy = getAgentBusySec(ag, t) - ag.capBusyBase;
-      return busy < occCap * Math.max(logged, 1800) - 1e-9;
+      return busy < occCap * Math.max(avail, 1800) - 1e-9;
     }
 
+    /* A wake-up that fires while the agent is on break/off-phone is dropped; the return re-checks and reschedules */
     function scheduleOccCheckIfNeeded(ag, t) {
       if (!occCapEnabled || ag.occCheckPending || ag.state !== 'IDLE') return;
       if (fifo.length === 0 && pendingOutbounds.length === 0) return;
-      var logged = getAgentLoggedSec(ag, t) - ag.capLoggedBase;
+      var avail = getAgentAvailSec(ag, t) - ag.capAvailBase;
       var busy = getAgentBusySec(ag, t) - ag.capBusyBase;
-      var targetLogged = Math.max(1800, busy / occCap);
-      var wakeT = t + Math.max(1, targetLogged - logged + 0.05);
+      var targetAvail = Math.max(1800, busy / occCap);
+      var wakeT = t + Math.max(1, targetAvail - avail + 0.05);
       if (wakeT <= endHorizon) {
         ag.occCheckPending = true;
         schedule(wakeT, 'OCC_CHECK', { ag: ag });
@@ -2873,7 +2877,18 @@
         case 'MIDNIGHT':
           rebaseCapAtMidnight();
           if (fifo.length === 0) releaseAfterMidnight(t);
-          else scheduleAfterMidnight();
+          else {
+            scheduleAfterMidnight();
+            if (occCapEnabled) schedule(t, 'CAP_RELEASE', null);
+          }
+          break;
+        case 'CAP_RELEASE':
+          // The cap budget just restarted: idle agents held by it can take waiting calls now
+          while (fifo.length > 0) {
+            var freedAg = findLongestIdleAgent(t);
+            if (!freedAg) break;
+            startCallOnAgent(freedAg, fifo.shift(), t);
+          }
           break;
         case 'CARRY_START':
           if (p.ag.state === 'OFF_SHIFT') { p.ag.pendingShiftEnd = true; handleAgentFree(p.ag, t); }
@@ -8212,7 +8227,7 @@
         ])
       ]),
       el('div', { class: 'grid grid-4' }, [
-        numField('Occupancy cap (%)', 'occCap', 100, 1, s.occCapEnabled ? 'Checked on total offered occupancy.' : 'Disabled — enable max occupancy cap above.', 10, 100, !s.occCapEnabled),
+        numField('Occupancy cap (%)', 'occCap', 100, 1, s.occCapEnabled ? 'Plan: checked on total offered occupancy. Simulation: measured per agent as busy / (busy + available), excluding breaks and shrinkage.' : 'Disabled — enable max occupancy cap above.', 10, 100, !s.occCapEnabled),
         numField('Minimum staffing (agents)', 'minStaff', null, 1, s.minStaffEnabled ? 'Applied even on 0-volume intervals.' : 'Disabled — enable minimum staffing floor above.', 0, 500, !s.minStaffEnabled),
         numField('Shrinkage % (excl. brk)', 'shrinkage', 100, 0.5, shrHint, 0, 90),
         numField('Adherence (%)', 'adherence', 100, 0.5, 'Separate multiplier from shrinkage.', 10, 100),
@@ -9249,11 +9264,12 @@
    * ========================================================================= */
   function fmtClockHMS(sec) {
     if (sec == null || !isFinite(sec)) return '—';
-    var total = Math.max(0, sec);
+    var dayOff = Math.floor(sec / 86400);
+    var total = sec - dayOff * 86400;
     var hh = Math.floor(total / 3600);
     var mm = Math.floor((total % 3600) / 60);
     var ss = Math.floor(total % 60);
-    return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+    return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0') + (dayOff ? ' (' + (dayOff > 0 ? '+' : '') + dayOff + 'd)' : '');
   }
 
   function renderSimQueue() {
@@ -10620,7 +10636,7 @@
     resetAllAppState();
   });
 
-  window.WFM_UI = { buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -11635,6 +11651,24 @@
     var en9Req = en9.roster.days[0].reqDailyHC;
     var en9Warn = en9.roster.warnings.some(function (w) { return w.indexOf('no number of shifts covers') >= 0; });
     push('ENG 09', 'Sizing never reports its search limit as the requirement, and warns', '<100 with warning', en9Req + (en9Warn ? ' with warning' : ' no warning'), 'rule', en9Req < 100 && en9Warn);
+
+    // ---- CAP 01-03: occupancy cap on busy / (busy + idle), after-midnight clock ----
+    var cap1 = D.simulateDay(Object.assign(enDay('2027-01-01', 16, [enAgent('A1', [[0, 28800]], [{ start: 1800, end: 9000, type: 'Break' }])], 0.1), { dayIdx: 0 }), { model: 'ERLANG_C', intervalSec: 1800, seed: 3, occCapEnabled: true, occCap: 0.5 },
+      Array.apply(null, Array(60)).map(function (_, i) { return enCall(i + 1, 9000, 600); }), [], false, true);
+    var cap1Occ = cap1.agentLog[0].occupancy;
+    push('CAP 01', 'Occupancy cap holds busy / (busy + idle), with breaks and off-phone left out', '0.45 to 0.53', f(cap1Occ, 3), 'one call', cap1Occ >= 0.45 && cap1Occ <= 0.53);
+
+    var cap2 = D.simulateDay(enDay('2027-01-01', 16, [enAgent('A1', [[0, 28800]], [{ start: 1500, end: 2500, type: 'Break' }])]), enCap, [enCall(1, 0, 1000), enCall(2, 1100, 100)], [], false, true);
+    var cap2At = cap2.callLog[1].answerSec;
+    var cap2M = D.simulateDay(Object.assign({}, enN1, { dayIdx: 0, agents: [enAgent('A1', [[82800, 86400]])], nextDay: Object.assign({ dayIdx: 1 }, enN2) }), enCap, [enCall(1, 82800, 2000), enCall(2, 85000, 100)], [], false, true);
+    var cap2MAt = cap2M.callLog[1].answerSec;
+    var cap2E = D.simulateDay(Object.assign({}, enN1, { dayIdx: 0, nextDay: Object.assign({ dayIdx: 1 }, enDay('2027-01-02', 48, [enAgent('A2', [[3600, 7200]])])) }), enCap, [enCall(1, 82800, 2000), enCall(2, 85000, 100)], [], false, true);
+    var cap2EAt = cap2E.callLog[1].answerSec;
+    push('CAP 02', 'A waiting call is served as soon as the idle agent is under the cap (after a break, and at 24:00)', '3000, 86400, 90000', f(cap2At, 1) + ', ' + f(cap2MAt, 1) + ', ' + f(cap2EAt, 1), '1.1s', cap2At >= 3000 && cap2At <= 3001.1 && near(cap2MAt, 86400, 1e-6) && near(cap2EAt, 90000, 1e-6));
+
+    var capFmt = window.WFM_UI.fmtClockHMS;
+    var cap3 = capFmt ? [capFmt(86399), capFmt(86705), capFmt(3600)].join(' | ') : 'missing';
+    push('CAP 03', 'Simulated clock times from 24:00 show the time of day with (+1d)', '23:59:59 | 00:05:05 (+1d) | 01:00:00', cap3, 'exact', cap3 === '23:59:59 | 00:05:05 (+1d) | 01:00:00');
 
     return out;
   }
