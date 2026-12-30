@@ -1027,7 +1027,7 @@
     if (c < 1) {
       return {
         model: 'ERLANG_A', status: 'NO_AGENTS', stable: false, agents: c, erlangs: a,
-        pw: 1, pAbandon: 1, pAnswer: 0, pAnsInT: 0, pShortAbn: 1 - Math.exp(-sT / Math.max(EPS, avgPatience)),
+        pw: 1, pAbandon: 1, pAnswer: 0, pAnsInT: 0, pShortAbn: avgPatience > 0 ? 1 - Math.exp(-sT / Math.max(EPS, avgPatience)) : 0,
         pAbnAfterT: Math.exp(-T / Math.max(EPS, avgPatience)),
         sl: 0, answerPct: 0, abandonPct: 1, asa: null, occupancy: null,
         offeredOccupancy: c > 0 ? a / c : null, realizedOccupancy: null,
@@ -1038,8 +1038,8 @@
     if (!isFiniteNum(theta) || theta <= 0) {
       var resB = evalErlangB(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
       resB.model = 'ERLANG_A';
-      resB.note = 'avgPatience <= 0: Erlang B loss, counted as short abandons';
-      return zeroPatience(resB, slDef);
+      resB.note = 'avgPatience <= 0 treated as Erlang B';
+      return resB;
     }
     if (theta > aht * 1e5 && c > a) {
       var resC = evalErlangC(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
@@ -1263,16 +1263,6 @@
   }
 
   /* Exact Erlang B (no waiting queue). Blocked calls leave at t = 0. */
-  /* Zero patience: a caller who finds no free agent is lost at once. The DES counts that as an abandon with
-   * wait 0, which is a short abandon (0 <= threshold); the plan uses the same rule as for any patience <= threshold. */
-  function zeroPatience(res, slDef) {
-    if (!(res.erlangs > 0)) return res;
-    var p = res.pAbandon, sl = computeServiceLevel(slDef, 1, res.pAnswer, res.pAnsInT, p, 0);
-    res.pShortAbn = p; res.pAbnAfterT = 0; res.sl = sl.sl; res.answerPct = sl.answerPct;
-    delete res.pBlock; delete res.blockPct;
-    return res;
-  }
-
   function evalErlangB(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef) {
     var iv = intervalSec > 0 ? intervalSec : 1800;
     var a = (calls > 0 && aht > 0) ? (calls * aht / iv) : 0;
@@ -1366,7 +1356,7 @@
       };
     }
     if (nAgents < 1) {
-      var shortAll = (D <= sT) ? 1 : 0;
+      var shortAll = 0; // a fixed patience limit never makes a short abandon
       var afterT = (D > T) ? 1 : 0;
       var sl0 = computeServiceLevel(slDef, 1, 0, 0, shortAll, afterT);
       return {
@@ -1381,8 +1371,8 @@
     if (!isFiniteNum(D) || D <= 0) {
       var rB = evalErlangB(nAgents, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
       rB.model = 'ERLANG_AMAX';
-      rB.note = 'maxPatience <= 0: Erlang B loss, counted as short abandons';
-      return zeroPatience(rB, slDef);
+      rB.note = 'maxPatience <= 0 equals Erlang B';
+      return rB;
     }
     if (D > aht * 1e5 && nAgents > a) {
       var rC = evalErlangC(nAgents, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
@@ -1455,7 +1445,9 @@
 
     var asa = pAnswer > EPS ? (eWaitServed / pAnswer) : null;
     // Under deterministic max patience D, EVERY abandonment occurs at exact wait = D
-    var pShortAbn = (sT >= D) ? pAbandon : 0;
+    // A short abandon is a quick hang-up by choice. Under a fixed limit D the call is lost because of the limit,
+    // so it counts as a normal lost call even when D is at or below the short-abandon threshold.
+    var pShortAbn = 0;
     var pAbnInT = (T >= D) ? pAbandon : 0;
     var pAbnAfterT = (D > T) ? pAbandon : 0;
     var slObj = computeServiceLevel(slDef, 1, pAnswer, pAnsInT, pShortAbn, pAbnAfterT);
@@ -3087,16 +3079,16 @@
               callStatus[p.id] = 'ABANDONED';
               abandoned++;
               ivStats[p.intervalIdx].abandoned++;
-              if (shortAbnSec >= 0) { shortAbandons++; ivStats[p.intervalIdx].shortAbandons++; }
+              // Zero patience is a configured limit, not a quick hang-up: a normal lost call
               if (0 > targetSLSec) { abandonedAfterT++; ivStats[p.intervalIdx].abandonedAfterT++; }
               if (trackCalls && inCallLog[p.id]) {
                 inCallLog[p.id].endSec = t;
                 inCallLog[p.id].waitSec = 0;
                 inCallLog[p.id].inSL = false;
-                inCallLog[p.id].status = shortAbnSec >= 0 ? 'Short Abn' : 'Abandoned';
+                inCallLog[p.id].status = 'Abandoned';
               }
               if (recordLog && eventLog.length < maxLogEvents) {
-                eventLog.push({ t: t, type: 'ABN', callId: p.id, wait: 0, q: fifo.length });
+                eventLog.push({ t: t, type: 'ABN', callId: p.id, wait: 0, short: false, q: fifo.length });
               }
             }
           } else {
@@ -3125,7 +3117,11 @@
             var ast = ivStats[p.intervalIdx];
             abandoned++;
             ast.abandoned++;
-            if (abWait <= shortAbnSec + 1e-9) { shortAbandons++; ast.shortAbandons++; }
+            // Short = quick hang-up by choice. A fixed patience limit at or below the threshold does not qualify
+            // (random Erlang A patience keeps the wait-based rule).
+            var abModel = String(simOpts.model || '').toUpperCase();
+            var isShort = abWait <= shortAbnSec + 1e-9 && (abModel === 'ERLANG_A' || abModel === 'A' || p.patience > shortAbnSec + 1e-9);
+            if (isShort) { shortAbandons++; ast.shortAbandons++; }
             if (abWait > targetSLSec + 1e-9) { abandonedAfterT++; ast.abandonedAfterT++; }
             if (abWait > maxWait) maxWait = abWait;
             if (abWait > ast.maxWait) ast.maxWait = abWait;
@@ -3133,10 +3129,10 @@
               inCallLog[p.id].endSec = t;
               inCallLog[p.id].waitSec = abWait;
               inCallLog[p.id].inSL = false;
-              inCallLog[p.id].status = abWait <= shortAbnSec + 1e-9 ? 'Short Abn' : 'Abandoned';
+              inCallLog[p.id].status = isShort ? 'Short Abn' : 'Abandoned';
             }
             if (recordLog && eventLog.length < maxLogEvents) {
-              eventLog.push({ t: t, type: 'ABN', callId: p.id, wait: abWait, q: fifo.length });
+              eventLog.push({ t: t, type: 'ABN', callId: p.id, wait: abWait, short: isShort, q: fifo.length });
             }
           }
           break;
@@ -8081,7 +8077,7 @@
     var pc = function (x) { return (x < 0.01 ? '<1' : Math.round(x * 100)) + '%'; };
     var a = share(T), b = share(sT);
     if (a > 0) out.msgs.push('Max patience ≤ SL seconds (' + T + 's) in ' + pc(a) + ' of rows: SLA will equal Answer % there.');
-    if (b > 0) out.msgs.push('Max patience ≤ short-abandon threshold (' + sT + 's) in ' + pc(b) + ' of rows: those abandons are excluded as short abandons.');
+    if (b > 0) out.msgs.push('Max patience ≤ short-abandon threshold (' + sT + 's) in ' + pc(b) + ' of rows: those calls are counted as lost, not excluded as short abandons.');
     var sorted = vals.slice().sort(function (x, y) { return x - y; });
     var med = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
     if (med > 0 && med < 10) { out.minutes = true; out.msgs.push('Median max patience is ' + med + 's: values look like minutes.'); }
@@ -8151,14 +8147,15 @@
         } else {
           var gap = iv.gap;
           if (gap != null) {
-            txt = (gap > 0 ? '+' : '') + gap.toFixed(0);
+            var whole = Number(gap.toFixed(0));
+            txt = whole > 0 ? '+' + whole : String(whole); // String(-0) is "0"
             eRow.push(Number(gap.toFixed(2)));
             if (gap < -0.5) { bg = 'rgba(225,29,46,0.36)'; fg = '#FFD1D5'; }
             else if (gap < 0) { bg = 'rgba(242,169,0,0.26)'; fg = '#FFE8B0'; }
             else if (gap <= 1.5) { bg = 'rgba(47,191,113,0.24)'; fg = '#C9F5DC'; }
             else { bg = 'rgba(125,162,214,0.20)'; fg = '#D4E4F7'; }
           } else eRow.push('');
-          tip = day.date + ' ' + iv.label + ' · Eff In (' + (vm.src === 'SIM' ? 'Simulated' : 'Plan') + '): ' + iv.effIn.toFixed(1) + ' · Req (Plan): ' + (iv.req != null ? iv.req : 'N/A') + ' · Gap: ' + fmtSigned(gap, 1);
+          tip = day.date + ' ' + iv.label + ' · Eff In (' + (vm.src === 'SIM' ? 'Simulated' : 'Plan') + '): ' + iv.effIn.toFixed(1) + ' · Req (Plan): ' + (iv.req != null ? iv.req : 'N/A') + ' · Gap: ' + (gap != null && Number(gap.toFixed(1)) === 0 ? '0.0' : fmtSigned(gap, 1));
         }
         var td = el('td', { class: 'heatmap-cell', style: 'background:' + bg + ';color:' + fg, text: txt });
         attachTip(td, tip);
@@ -8583,7 +8580,7 @@
           ['D', 'Def D: Ans ≤ T / Offered (incl. Short Abn)']
         ], 'Applied consistently in kernel, DES, and dashboard.'),
         selField('Staffing target mode', 'targetMode', TARGET_MODE_OPTIONS, 'What MET / MISS measures.'),
-        numField('Short abandon threshold (s)', 'shortAbandonSec', null, 1, 'Excluded from Answer % and Def A (included in Def D).', 0, 600),
+        numField('Short abandon threshold (s)', 'shortAbandonSec', null, 1, 'Excluded from Answer % and Def A (included in Def D). Affects Erlang A only. With A-Max every caller waits to the patience limit, so no abandon counts as short.', 0, 600),
         numField('Target SL (%)', 'targetSL', 100, 1, 'Used when mode is SLA or SLA + ASA.', 1, 99.9, !usesSL(tm)),
         numField('SL seconds (T)', 'targetSLSec', null, 1, 'Answer-time threshold T (s) for Service Level. Used in every mode (SL is always reported).', 0, 600),
         numField('Target ASA (s)', 'targetASA', null, 1, 'Used when mode is ASA or SLA + ASA (does not change T).', 0.5, 600, !usesASA(tm)),
@@ -9145,7 +9142,7 @@
       makeKpi('ASA', blockedOr(w.overloaded ? na : fmtSec(w.asa)), srcName + ' · ' + (usesASA(s.targetMode) ? 'Target ≤ ' + s.targetASA + 's' : 'Answered calls only'), flag(usesASA(s.targetMode), w.asa != null && w.asa <= s.targetASA), 'Average speed of answer for answered calls only.'),
       makeKpi('Answer %', blockedOr(w.overloaded ? na : fmtPct(w.ans)), srcName + ' · ' + (usesAnswer(s.targetMode) ? 'Target ≥ ' + fmtPct(s.targetAnswer, 0) + ' · ' : '') + 'Ans / (Off − ShortAbn)', flag(usesAnswer(s.targetMode), w.ans != null && w.ans >= s.targetAnswer), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
       makeKpi('Abandon %', blockedOr(fmtPct(w.abnPct)), srcName + ' · Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
-      makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + ' · Cap ' + fmtPct(s.occCap, 0)), (isHcBlocked || hasIntegrityError) ? 'MISS' : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN'), 'Realized occupancy without silent 100% clamping.'),
+      makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + (s.occCapEnabled ? ' · Cap ' + fmtPct(s.occCap, 0) : '') + (!isSim && w.occ > 1 ? ' · offered work exceeds capacity' : '')), (isHcBlocked || hasIntegrityError) ? 'MISS' : (!s.occCapEnabled ? null : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN')), 'Realized occupancy without silent 100% clamping.'),
       makeKpi('Required HC', rc.ctx.reqHC != null ? String(rc.ctx.reqHC) : String(Math.ceil(pt.reqPeak)), 'Plan · weekly headcount · peak eff ' + pt.reqPeak),
       makeKpi('Scheduled HC', blockedOr(rc.ctx.rosterHC != null ? String(rc.ctx.rosterHC) : String(Math.ceil(pt.schedPeak))), 'Plan · ' + hcModeLabel + ' · peak sched ' + pt.schedPeak),
       makeKpi('Staffing Gap', blockedOr(fmtSigned(gapHC, 0) + ' ag-d'), 'Plan · Scheduled − Required, agent-days per period', isHcBlocked || gapHC < 0 ? 'MISS' : 'MET'),
@@ -9224,7 +9221,7 @@
       el('div', { class: 'panel' }, [
         el('div', { class: 'panel-head' }, [
           el('h2', { class: 'panel-title', text: 'Occupancy Trend (' + selDay.date + ') · ' + srcName }),
-          el('div', { class: 'chart-legend' }, [legend('leg-swatch', '#E11D2E', 'Total Occ'), legend('leg-swatch', '#7DA2D6', 'Inbound Occ'), legend('leg-swatch', '#F2A900', 'Cap')])
+          el('div', { class: 'chart-legend' }, [legend('leg-swatch', '#E11D2E', 'Total Occ'), legend('leg-swatch', '#7DA2D6', 'Inbound Occ'), s.occCapEnabled ? legend('leg-swatch', '#F2A900', 'Cap') : null])
         ]),
         el('div', { class: 'chart-box' }, [chartOccupancySVG(chartDay, s)])
       ]),
@@ -10534,7 +10531,6 @@
     for (var i = 0; i < log.agentCount; i++) states[i] = 'OFF_SHIFT';
     var q = 0, offered = 0, answered = 0, ansT = 0, abandoned = 0, blocked = 0, shortAbn = 0, abnAfterT = 0, maxWait = 0;
     var T = set.targetSLSec != null ? set.targetSLSec : 20;
-    var sT = set.shortAbandonSec != null ? set.shortAbandonSec : 5;
     var queued = new Set();
     var tNow = log.openSec;
     var lim = Math.min(upToIdx, log.events.length - 1);
@@ -10552,7 +10548,7 @@
         q = ev.q;
       } else if (ev.type === 'ABN') {
         abandoned++;
-        if (ev.wait <= sT + 1e-9) shortAbn++;
+        if (ev.short) shortAbn++;
         if (ev.wait > T + 1e-9) abnAfterT++;
         if (ev.wait > maxWait) maxWait = ev.wait;
         q = ev.q;
@@ -11244,8 +11240,9 @@
     // Short abandon threshold handling in DES
     var saArr = [{ id: 1, arrival: 0, service: 50, patience: 3, intervalIdx: 0 }, { id: 2, arrival: 1, service: 50, patience: 3, intervalIdx: 0 }];
     var saAg = [{ id: 'A1', startSec: 0, endSec: 1800, spans: [{ start: 0, end: 1800 }], breaks: [] }];
-    var saRes = D.simulateDay({ date: '2026-01-01', openSec: 0, closeSec: 1800, intervals: [{ startSec: 0, calls: 2, aht: 50, maxPatience: 3 }], agents: saAg }, { intervalSec: 1800, shortAbandonSec: 5, applyShrinkAdh: false }, saArr, [], false);
-    push('S08', 'DES tags abandon wait=3s <= shortAbandonSec=5s as short abandon', '1', String(saRes.shortAbandons), 'exact', saRes.shortAbandons === 1);
+    var saRun = function (model) { return D.simulateDay({ date: '2026-01-01', openSec: 0, closeSec: 1800, intervals: [{ startSec: 0, calls: 2, aht: 50, maxPatience: 3, avgPatience: 3 }], agents: saAg }, { model: model, intervalSec: 1800, shortAbandonSec: 5, applyShrinkAdh: false }, saArr, [], false).shortAbandons; };
+    var saGot = saRun('ERLANG_A') + ', ' + saRun('ERLANG_AMAX');
+    push('S08', 'Abandon at 3s with threshold 5s is short under Erlang A (random patience), not under A-Max (the caller waited to the fixed limit, so it is a lost call)', '1, 0', saGot, 'exact', saGot === '1, 0');
 
     // ---- B01-B08: Break & WFM Planning Invariants ----
     var sampleCsv = DT.generateSampleCSV();
@@ -12239,19 +12236,34 @@
         return [d.primary, close(staff.gain, mix(8.9 + 1) - m.answerPct)].join(',');
       });
       res('RES 06', 'Live replay holds the whole day: end totals equal replication 1 (short abandons and SL included)', 'false,true', function () {
-        var s = Object.assign(UI.getDefaultSettings(), { hcMode: 'INTERVAL', replications: 1 });
+        var s = Object.assign(UI.getDefaultSettings(), { hcMode: 'INTERVAL', replications: 1, model: 'ERLANG_A' });
         var ivs = [];
-        for (var k = 0; k < 48; k++) ivs.push(iv({ startSec: k * 1800, label: String(k), calls: 60, maxPatience: k % 2 ? 4 : 60, hc: 7 }));
+        for (var k = 0; k < 48; k++) ivs.push(iv({ startSec: k * 1800, label: String(k), calls: 60, avgPatience: k % 2 ? 4 : 60, hc: 7 }));
         var day = { date: '2026-03-02', openSec: 0, closeSec: 86400, override: {}, intervals: ivs };
         var sim = D.runSimulation(SC.evaluatePlan([day], s, null).days, s);
         var log = sim.replay.log, m = sim.replay.metrics;
         var r = UI.computeReplayState(log, log.events.length - 1, s);
         return [log.truncated, r.offered === m.offered && r.answered === m.answered && r.abandoned === m.abandoned && r.shortAbandons === m.shortAbandons && m.shortAbandons > 0 && close(r.sl, m.sl)].join(',');
       });
-      res('RES 07', 'Patience 0: plan and DES both count the lost calls as short abandons', 'true,1,1,1', function () {
-        var r = K.evaluateModel({ model: 'ERLANG_AMAX', agents: 7, calls: 60, aht: 240, maxPatience: 0, targetSLSec: 20, shortAbandonSec: 5, intervalSec: 1800, slDef: 'A' });
-        var sim = simOf(mk(null, { maxPatience: 0, hc: 7 }));
-        return [r.pShortAbn > 0 && close(r.pShortAbn, r.pAbandon), r.answerPct.toFixed(0), sim.overall.answerPct.mean.toFixed(0), r.sl.toFixed(0)].join(',');
+      var patienceReq = function (mode, pat) {
+        return K.requiredStaffing({ model: 'ERLANG_AMAX', calls: 60, aht: 240, maxPatience: pat, targetMode: mode, targetSL: 0.8, targetSLSec: 20, targetASA: 20, targetAnswer: 0.9, shortAbandonSec: 5, slDef: 'A', intervalSec: 1800 }).reqAgents;
+      };
+      res('RES 07', 'Patience at or below the short threshold is a lost call: required agents at 0/3/5s are not below those at 10s minus 1', 'true,true,9,11', function () {
+        var ok = function (mode) { return [0, 3, 5].every(function (p) { return patienceReq(mode, p) >= patienceReq(mode, 10) - 1; }); };
+        return [ok('SLA'), ok('ANSWER'), patienceReq('SLA', 0), patienceReq('ANSWER', 0)].join(',');
+      });
+      res('RES 11', 'Patience 0 and 3s: plan and simulation SL and Answer % agree within 2 points, no short abandons', 'true,true,0,true,true,0', function () {
+        var out = [];
+        [0, 3].forEach(function (pat) {
+          var s = Object.assign(UI.getDefaultSettings(), { hcMode: 'INTERVAL', replications: 40 }), ivs = [];
+          for (var k = 0; k < 24; k++) ivs.push(iv({ startSec: k * 1800, label: String(k), maxPatience: pat, hc: 10 }));
+          var ev = SC.evaluatePlan([{ date: '2026-03-02', openSec: 0, closeSec: 43200, override: {}, intervals: ivs }], s, null);
+          var sim = D.runSimulation(ev.days, s);
+          out.push(Math.abs(sim.overall.sl.mean - ev.days[0].sl) <= 0.02 && ev.days[0].sl < 0.99,
+            Math.abs(sim.overall.answerPct.mean - ev.days[0].answerPct) <= 0.02 && ev.days[0].answerPct < 0.99,
+            sim.daySummaries[0].intervals.reduce(function (n, x) { return n + x.shortAbandons; }, 0));
+        });
+        return out.join(',');
       });
       res('RES 08', 'Patience warnings (below T, below short threshold, looks like minutes); an average column is not Max Patience', '3,true,-1,1', function () {
         var w = UI.patienceWarnings([{ intervals: [iv({ maxPatience: 3 }), iv({ maxPatience: 2 }), iv({ maxPatience: 3 })] }], UI.getDefaultSettings());
