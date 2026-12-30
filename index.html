@@ -711,7 +711,9 @@
       gap: 14px;
       flex-wrap: wrap;
     }
+    .results-body { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
     .results-stale { opacity: 0.55; filter: grayscale(0.7); }
+    #view-results .kpi-sub { white-space: normal; }
     .source-switch { margin: 0 0 10px; align-items: center; flex-wrap: wrap; }
     .panel-stale {
       border-color: rgba(242, 169, 0, 0.5);
@@ -7956,7 +7958,8 @@
         attachTip(rect, labels[i] + ' · ' + seriesList[s].name + ': ' + (isPct ? fmtPct(v) : v.toFixed(1)));
         svg.appendChild(rect);
       }
-      svg.appendChild(svgEl('text', { x: padL + i * gw + gw / 2, y: H - 10, fill: '#A7A7B0', 'font-size': 9.5, 'text-anchor': 'middle', 'font-family': 'monospace', text: labels[i].slice(5) || labels[i] }));
+      // Dates show as MM-DD; with many days only every n-th label is drawn so they do not overlap
+      if (i % Math.max(1, Math.ceil(labels.length / 12)) === 0) svg.appendChild(svgEl('text', { x: padL + i * gw + gw / 2, y: H - 10, fill: '#A7A7B0', 'font-size': 9.5, 'text-anchor': 'middle', 'font-family': 'monospace', text: /^\d{4}-/.test(labels[i]) ? labels[i].slice(5) : labels[i] }));
     }
     if (targetLine != null) {
       var ty = padT + ph - K.clamp(targetLine / yMax, 0, 1) * ph;
