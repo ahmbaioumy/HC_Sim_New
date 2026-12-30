@@ -2651,6 +2651,19 @@
       }
     }
 
+    // Outbound not started yesterday goes to the front of the queue, in its original order
+    var carriedIn = (carryIn && carryIn.outbound) || [];
+    carriedIn.forEach(function (ob) {
+      pendingOutbounds.push(ob);
+      if (!trackCalls) return;
+      obCallLog[ob.id] = {
+        ref: ob.ref, seqId: ob.seqId, type: 'Outbound', intervalIdx: 0, intervalLabel: getIvLabel(0),
+        arrivalSec: ob.start, answerSec: null, endSec: null, waitSec: null, serviceSec: ob.duration, patienceSec: null,
+        queueAtArr: 0, inSL: null, status: 'Unfinished', agentId: null, carriedFrom: ob.origDate
+      };
+      callRecords.push(obCallLog[ob.id]);
+    });
+
     function getAgentBusySec(ag, t) {
       var cur = ag.inboundBusySec + ag.outboundBusySec;
       if ((ag.state === 'ON_CALL' || ag.state === 'OUTBOUND') && t > ag.lastStateChange) cur += (t - ag.lastStateChange);
@@ -2749,10 +2762,17 @@
       ag.currentOutbound = ob;
       ag.obCallsHandled++;
       outboundHandled++;
-      ivStats[ob.intervalIdx].outboundCalls++;
-      setAgentState(ag, 'OUTBOUND', t, (trackCalls && obCallLog[ob.id]) ? obCallLog[ob.id].ref : ('OB-call-' + String(ob.id).padStart(2, '0')));
+      // A carried item counts in the interval where it is actually started
+      var obIv = ob.ref ? ivIdxForTime(t) : ob.intervalIdx;
+      if (ivStats[obIv]) ivStats[obIv].outboundCalls++;
+      var obRef = ob.ref || ('OB-call-' + String(ob.id).padStart(2, '0'));
+      if (ob.ref && trackCalls && obCallLog[ob.id]) {
+        obCallLog[ob.id].intervalIdx = obIv;
+        obCallLog[ob.id].intervalLabel = getIvLabel(obIv);
+      }
+      setAgentState(ag, 'OUTBOUND', t, obRef);
       schedule(t + ob.duration, 'OUTBOUND_END', { ag: ag, ob: ob });
-      addCarry(ag, t, t + ob.duration, 'OUTBOUND', 'OB-call-' + String(ob.id).padStart(2, '0'));
+      addCarry(ag, t, t + ob.duration, 'OUTBOUND', obRef);
       if (trackCalls && obCallLog[ob.id]) {
         var recOb = obCallLog[ob.id];
         recOb.answerSec = t;
@@ -3207,6 +3227,22 @@
       };
     });
 
+    // Continuing day: outbound not started by 24:00 moves to the next day instead of staying unfinished
+    var carriedOut = 0;
+    if (nextDay && (nextDay.intervals || []).length > 0) {
+      carryOut.outbound = pendingOutbounds.map(function (ob) {
+        var origDate = ob.origDate || daySpec.date;
+        var origId = ob.origDate ? ob.seqId : ob.id;
+        if (trackCalls && obCallLog[ob.id]) obCallLog[ob.id].status = 'Carried over';
+        return {
+          id: 'C:' + origDate + ':' + origId, seqId: origId, origDate: origDate,
+          ref: 'OB-call-' + String(origId).padStart(2, '0') + ' (from ' + origDate + ')',
+          start: ob.start - 86400, duration: ob.duration
+        };
+      });
+      carriedOut = pendingOutbounds.length;
+    }
+
     var dayHasIntegrityErr = integrityDiagnostics.length > 0 || dayTotOccRes.integrityError || dayInOccRes.integrityError || dayOutOccRes.integrityError;
     var daySLObj = K.computeServiceLevel(slDef, offered, answered, answeredInT, shortAbandons, abandonedAfterT);
     var dayASA = answered > 0 ? waitSumAns / answered : null;
@@ -3222,8 +3258,10 @@
       abandonedAfterT: abandonedAfterT,
       inQueueEnd: inQueueEnd,
       outboundCalls: outboundHandled,
-      outboundUnfinished: pendingOutbounds.length,
+      outboundUnfinished: pendingOutbounds.length - carriedOut,
       outboundOffered: outboundStream ? outboundStream.length : 0,
+      outboundCarriedIn: carriedIn.length,
+      outboundCarriedOut: carriedOut,
       breaksSkippedAtShiftEnd: breaksSkippedAtShiftEnd,
       sl: daySLObj.sl,
       answerPct: daySLObj.answerPct,
@@ -3391,6 +3429,7 @@
               shortAbandons: dm.shortAbandons, inQueueEnd: dm.inQueueEnd,
               outboundOffered: dm.outboundOffered, outboundCalls: dm.outboundCalls,
               outboundUnfinished: dm.outboundUnfinished,
+              outboundCarriedIn: dm.outboundCarriedIn, outboundCarriedOut: dm.outboundCarriedOut,
               breaksSkippedAtShiftEnd: dm.breaksSkippedAtShiftEnd,
               sl: dm.sl, asa: dm.asa, maxWait: dm.maxWait, blockPct: dm.blockPct,
               realizedOccupancy: dm.realizedOccupancy, rawRealizedOccupancy: dm.rawRealizedOccupancy,
@@ -3506,6 +3545,8 @@
         outboundOffered: summarize(list.map(function (x) { return x.outboundOffered || 0; })).mean,
         outboundCalls: summarize(list.map(function (x) { return x.outboundCalls; })).mean,
         outboundUnfinished: summarize(list.map(function (x) { return x.outboundUnfinished || 0; })).mean,
+        outboundCarriedIn: summarize(list.map(function (x) { return x.outboundCarriedIn || 0; })).mean,
+        outboundCarriedOut: summarize(list.map(function (x) { return x.outboundCarriedOut || 0; })).mean,
         breaksSkippedAtShiftEnd: summarize(list.map(function (x) { return x.breaksSkippedAtShiftEnd || 0; })).mean,
         sl: slSum, answerPct: ansSum, asa: asaSum, blockPct: blkSum, abandonPct: abnSum,
         totalOccupancy: occSum, inboundOccupancy: inOccSum,
@@ -8898,8 +8939,9 @@
       var ibSimAnsShow = (sm && !STATE.simOutdated && !d.hcBlocked && sm.answered != null) ? sm.answered : null;
       var obUnfin = (sm && !STATE.simOutdated && sm.outboundUnfinished != null) ? sm.outboundUnfinished : 0;
       var obDefHrs = d.unallocatedOutboundHours || 0;
+      var obCarryTxt = obHandledShow == null ? '' : ((sm.outboundCarriedIn > 0.05 ? ' · ' + sm.outboundCarriedIn.toFixed(1) + ' carried in from the previous day' : '') + (sm.outboundCarriedOut > 0.05 ? ' · ' + sm.outboundCarriedOut.toFixed(1) + ' carried over to the next day' : ''));
       var obHandledTitle = obHandledShow != null
-        ? ('Simulated mean OB handled (vs ' + (obSimOffShow != null ? obSimOffShow.toFixed(1) : '—') + ' simulated OB offered)' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : ''))
+        ? ('Simulated mean OB handled (vs ' + (obSimOffShow != null ? obSimOffShow.toFixed(1) : '—') + ' simulated OB offered)' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : '') + obCarryTxt)
         : (obHasData
           ? ('Run simulation to view simulated OB handled count.' + (obDefHrs > 0.01 ? ' Analytical IB-first priority deferred ' + obDefHrs.toFixed(1) + 'h OB.' : ''))
           : 'No outbound volume with AHT uploaded for this day.');
@@ -9300,7 +9342,7 @@
     var allCalls = [];
     var m = {
       offered: 0, answered: 0, blocked: 0, abandoned: 0, shortAbandons: 0,
-      outboundOffered: 0, outboundCalls: 0, outboundUnfinished: 0,
+      outboundOffered: 0, outboundCalls: 0, outboundUnfinished: 0, outboundCarriedIn: 0, outboundCarriedOut: 0,
       sl: null, asa: null, maxWait: 0, integrityError: false
     };
     var waitSumSq = 0, ansSumSq = 0;
@@ -9317,6 +9359,8 @@
       m.outboundOffered += dm.outboundOffered || 0;
       m.outboundCalls += dm.outboundCalls || 0;
       m.outboundUnfinished += dm.outboundUnfinished || 0;
+      m.outboundCarriedIn += dm.outboundCarriedIn || 0;
+      m.outboundCarriedOut += dm.outboundCarriedOut || 0;
       if (dm.maxWait != null && dm.maxWait > m.maxWait) m.maxWait = dm.maxWait;
       if (dm.asa != null && dm.answered > 0) { waitSumSq += dm.asa * dm.answered; ansSumSq += dm.answered; }
       if (dm.integrityError) m.integrityError = true;
@@ -9374,7 +9418,7 @@
       makeKpi('Offered (IN)', fmtNum(m.offered || 0, 0), 'Rep 1 · ' + dateLabel + (csvInRef != null ? (' · CSV ' + fmtNum(csvInRef, 0)) : '')),
       makeKpi('Answered (IN)', fmtNum(m.answered || 0, 0), 'Handled by agents (≤ Rep 1 offered)'),
       makeKpi('Abandoned', fmtNum(m.abandoned || 0, 0), 'Short abn: ' + fmtNum(m.shortAbandons || 0, 0) + (((m.blocked || 0) > 0 || STATE.settings.model === 'ERLANG_B') ? ' · Blocked: ' + fmtNum(m.blocked || 0, 0) : '')),
-      makeKpi('OB Offered / Done', fmtNum(m.outboundOffered || 0, 0) + ' / ' + fmtNum(m.outboundCalls || 0, 0), (csvObRef != null ? ('CSV ' + fmtNum(csvObRef, 0) + ' · ') : '') + ((m.outboundUnfinished || 0) > 0 ? m.outboundUnfinished + ' unfinished' : 'All handled')),
+      makeKpi('OB Offered / Done', fmtNum(m.outboundOffered || 0, 0) + ' / ' + fmtNum(m.outboundCalls || 0, 0), (csvObRef != null ? ('CSV ' + fmtNum(csvObRef, 0) + ' · ') : '') + ((m.outboundUnfinished || 0) > 0 ? m.outboundUnfinished + ' unfinished' : (m.outboundCarriedOut > 0 ? 'None unfinished' : 'All handled')) + (m.outboundCarriedIn > 0 ? ' · ' + m.outboundCarriedIn + ' carried in' : '') + (m.outboundCarriedOut > 0 ? ' · ' + m.outboundCarriedOut + ' carried over' : '')),
       makeKpi('Rep 1 SL', fmtPct(m.sl), 'Def ' + STATE.settings.slDef + ' · T=' + (STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20) + 's'),
       makeKpi('Rep 1 ASA', fmtSec(m.asa), 'Max wait ' + fmtSec(m.maxWait))
     ]));
@@ -9388,7 +9432,7 @@
     ].map(function (o) { return el('option', { value: o[0], text: o[1], selected: sq.type === o[0] }); }));
     var statusSel = el('select', { style: 'width:145px', onchange: function (e) { sq.status = e.target.value; renderTable(); } }, [
       ['ALL', 'All statuses'], ['Answered', 'Answered'], ['Blocked', 'Blocked'], ['Abandoned', 'Abandoned'],
-      ['Short Abn', 'Short Abn'], ['Handled', 'Handled (OB)'], ['In Queue', 'In Queue'], ['Unfinished', 'Unfinished (OB)']
+      ['Short Abn', 'Short Abn'], ['Handled', 'Handled (OB)'], ['In Queue', 'In Queue'], ['Unfinished', 'Unfinished (OB)'], ['Carried over', 'Carried over (OB)']
     ].map(function (o) { return el('option', { value: o[0], text: o[1], selected: sq.status === o[0] }); }));
     var ivSel = el('select', { style: 'width:118px', onchange: function (e) { sq.interval = e.target.value; renderTable(); } },
       [['ALL', 'All intervals']].concat(ivList.map(function (v) { return [v, v]; }))
@@ -11669,6 +11713,31 @@
     var capFmt = window.WFM_UI.fmtClockHMS;
     var cap3 = capFmt ? [capFmt(86399), capFmt(86705), capFmt(3600)].join(' | ') : 'missing';
     push('CAP 03', 'Simulated clock times from 24:00 show the time of day with (+1d)', '23:59:59 | 00:05:05 (+1d) | 01:00:00', cap3, 'exact', cap3 === '23:59:59 | 00:05:05 (+1d) | 01:00:00');
+
+    // ---- OBC 01-03: unfinished outbound moves into the next day ----
+    function obCall(id, t, dur) { return { id: id, start: t, duration: dur, intervalIdx: Math.floor(t / 1800) }; }
+    var ob1a = D.simulateDay(Object.assign({}, enDay('2027-01-01', 48, [enAgent('A1', [[84600, 86400]])]), { dayIdx: 0, nextDay: Object.assign({ dayIdx: 1 }, enDay('2027-01-02', 48, [])) }), enC, [enCall(1, 84600, 1800)], [obCall(1, 85000, 300)], false, true);
+    var ob1b = D.simulateDay(Object.assign({}, enDay('2027-01-02', 48, [enAgent('A1', [[600, 25200]])]), { dayIdx: 1, carryIn: ob1a.carryOut }), enC, [enCall(1, 10, 100), enCall(2, 20, 100)], [], false, true);
+    var ob1r = ob1b.callLog.filter(function (c) { return c.type === 'Outbound'; })[0] || {};
+    var ob1Got = [ob1a.callLog[1].status, ob1a.outboundCarriedOut, ob1a.outboundUnfinished, ob1b.outboundCarriedIn, ob1b.outboundCalls, ob1r.answerSec, ob1r.waitSec, ob1r.ref].join(', ');
+    push('OBC 01', 'Unstarted outbound is served next day, after waiting inbound, with its original wait', 'Carried over, 1, 0, 1, 1, 800, 2200, OB-call-01 (from 2027-01-01)', ob1Got, 'exact', ob1Got === 'Carried over, 1, 0, 1, 1, 800, 2200, OB-call-01 (from 2027-01-01)');
+
+    function obDays(second, secondOpen) {
+      var ds = [enDay('2027-01-01', 48, [enAgent('A1', [[82800, 86400]])]), enDay(second, 48, []), enDay('2027-01-03', 48, [enAgent('A1', [[0, 25200]])])];
+      ds[0].intervals[47] = { startSec: 84600, calls: 0, aht: 0, shrinkage: 0, absenteeism: 0, adherence: 1, outboundVolume: 6, outboundAHT: 1800 };
+      if (secondOpen) { ds[1].openSec = secondOpen; ds[1].intervals = ds[1].intervals.slice(secondOpen / 1800); }
+      return D.runSimulation(ds, { model: 'ERLANG_C', intervalSec: 1800, replications: 1, seed: 5 });
+    }
+    function obRow(r, date) { var m = r.callLogs[date].metrics; return { off: m.outboundOffered, inn: m.outboundCarriedIn, done: m.outboundCalls, out: m.outboundCarriedOut, unf: m.outboundUnfinished }; }
+    var ob2 = obDays('2027-01-02');
+    var ob2R = ['2027-01-01', '2027-01-02', '2027-01-03'].map(function (d) { return obRow(ob2, d); });
+    var ob2Bal = ob2R.every(function (x) { return x.off + x.inn === x.done + x.out + x.unf; });
+    var ob2Done = ob2R[0].done + ob2R[1].done + ob2R[2].done, ob2Left = ob2R[2].unf;
+    push('OBC 02', '3-day run with rollover: offered + carried in = handled + carried out + unfinished, nothing lost or repeated', 'balanced, 6 total, rolled twice', ob2R.map(function (x) { return [x.off, x.inn, x.done, x.out, x.unf].join('/'); }).join(' '), 'exact', ob2Bal && ob2Done + ob2Left === 6 && ob2R[1].inn > 0 && ob2R[2].inn === ob2R[1].inn && ob2R[2].done > ob2R[2].off);
+
+    var ob3a = obRow(obDays('2027-01-04'), '2027-01-01'), ob3b = obRow(obDays('2027-01-02', 32400), '2027-01-01');
+    var ob3Got = [ob3a.out, ob3a.done + ob3a.unf, ob3b.out, ob3b.done + ob3b.unf].join(', ');
+    push('OBC 03', 'No carry when the next date is missing or does not open at 00:00', '0, 6, 0, 6', ob3Got, 'exact', ob3Got === '0, 6, 0, 6');
 
     return out;
   }
