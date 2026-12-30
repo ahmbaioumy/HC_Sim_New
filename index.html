@@ -2037,7 +2037,8 @@
     OCC_CHECK: 9
   };
 
-  /* Pre-generate independent inbound Poisson arrival stream for one day (Common Random Numbers).
+  /* Pre-generate independent inbound arrival stream for one day (Common Random Numbers).
+   * Default: homogeneous Poisson per interval. Optional opts.arrivalMode='exact' matches exact CSV integer counts.
    * Adding or removing agents NEVER alters these calls. */
   function generateArrivalStream(intervals, seed, openSec, closeSec, opts) {
     var o = opts || {};
@@ -2045,6 +2046,7 @@
     var cv = o.lognormalCV != null ? Number(o.lognormalCV) : 0.6;
     var ivSec = o.intervalSec > 0 ? o.intervalSec : 1800;
     var model = String(o.model || 'ERLANG_AMAX').toUpperCase();
+    var exactMode = String(o.arrivalMode || 'poisson').toLowerCase() === 'exact';
     var rng = mulberry32(seed >>> 0);
     // Separate patience RNG preserves CRN arrival/service streams across models
     var patRng = mulberry32((seed ^ 0x51F2A3B1) >>> 0);
@@ -2064,31 +2066,57 @@
       var avgPat = iv.avgPatience != null ? Number(iv.avgPatience) : (o.defaultAvgPatience != null ? Number(o.defaultAvgPatience) : Math.max(1, maxPat * 0.5));
       if (vol <= 0 || aht <= 0) continue;
 
-      var lambda = vol / ivSec; // calls per second
-      var t = ivStart;
-      while (true) {
-        t += expSample(rng, 1.0 / lambda);
-        if (t >= effEnd) break;
-        var svc = dist === 'lognormal' ? lognormalSample(normFn, aht, cv) : expSample(rng, aht);
-        if (svc < 0.5) svc = 0.5;
-        var pat = Math.max(0, maxPat); // ERLANG_AMAX default: exact deterministic max patience
-        if (model === 'ERLANG_C') pat = Infinity;
-        else if (model === 'ERLANG_B') pat = 0;
-        else if (model === 'ERLANG_A') pat = avgPat > 0 ? expSample(patRng, avgPat) : 0;
-        calls.push({
-          id: id++,
-          arrival: t,
-          service: svc,
-          patience: pat,
-          intervalIdx: i
-        });
+      if (exactMode) {
+        var nExact = Math.round(vol);
+        var span = Math.max(0, effEnd - ivStart);
+        var arrTimes = [];
+        for (var ei = 0; ei < nExact; ei++) arrTimes.push(ivStart + rng() * span);
+        arrTimes.sort(function (a, b) { return a - b; });
+        for (var ej = 0; ej < arrTimes.length; ej++) {
+          var svcE = dist === 'lognormal' ? lognormalSample(normFn, aht, cv) : expSample(rng, aht);
+          if (svcE < 0.5) svcE = 0.5;
+          var patE = Math.max(0, maxPat);
+          if (model === 'ERLANG_C') patE = Infinity;
+          else if (model === 'ERLANG_B') patE = 0;
+          else if (model === 'ERLANG_A') patE = avgPat > 0 ? expSample(patRng, avgPat) : 0;
+          calls.push({
+            id: id++,
+            arrival: arrTimes[ej],
+            service: svcE,
+            patience: patE,
+            intervalIdx: i
+          });
+        }
+      } else {
+        var lambda = vol / ivSec; // calls per second
+        var t = ivStart;
+        while (true) {
+          t += expSample(rng, 1.0 / lambda);
+          if (t >= effEnd) break;
+          var svc = dist === 'lognormal' ? lognormalSample(normFn, aht, cv) : expSample(rng, aht);
+          if (svc < 0.5) svc = 0.5;
+          var pat = Math.max(0, maxPat); // ERLANG_AMAX default: exact deterministic max patience
+          if (model === 'ERLANG_C') pat = Infinity;
+          else if (model === 'ERLANG_B') pat = 0;
+          else if (model === 'ERLANG_A') pat = avgPat > 0 ? expSample(patRng, avgPat) : 0;
+          calls.push({
+            id: id++,
+            arrival: t,
+            service: svc,
+            patience: pat,
+            intervalIdx: i
+          });
+        }
       }
     }
     return calls;
   }
 
-  /* Pre-generate outbound workload items per interval (never counted as inbound calls) */
-  function generateOutboundStream(intervals, seed, closeSec, ivSec) {
+  /* Pre-generate outbound workload items per interval (never counted as inbound calls).
+   * Default: homogeneous Poisson per interval. Optional opts.arrivalMode='exact' matches exact CSV integer counts. */
+  function generateOutboundStream(intervals, seed, closeSec, ivSec, opts) {
+    var o = opts || {};
+    var exactMode = String(o.arrivalMode || 'poisson').toLowerCase() === 'exact';
     var rng = mulberry32((seed ^ 0x9E3779B9) >>> 0);
     var items = [];
     var id = 1;
@@ -2100,13 +2128,25 @@
       var ivStart = iv.startSec != null ? iv.startSec : i * ivSec;
       if (ivStart >= closeSec) break;
       var effEnd = Math.min(ivStart + ivSec, closeSec);
-      var lambda = obVol / ivSec;
-      var t = ivStart;
-      while (true) {
-        t += expSample(rng, 1.0 / lambda);
-        if (t >= effEnd) break;
-        var svc = Math.max(1, expSample(rng, obAht));
-        items.push({ id: id++, start: t, duration: svc, intervalIdx: i });
+      if (exactMode) {
+        var nOb = Math.round(obVol);
+        var spanOb = Math.max(0, effEnd - ivStart);
+        var obTimes = [];
+        for (var oi = 0; oi < nOb; oi++) obTimes.push(ivStart + rng() * spanOb);
+        obTimes.sort(function (a, b) { return a - b; });
+        for (var oj = 0; oj < obTimes.length; oj++) {
+          var svcOb = Math.max(1, expSample(rng, obAht));
+          items.push({ id: id++, start: obTimes[oj], duration: svcOb, intervalIdx: i });
+        }
+      } else {
+        var lambda = obVol / ivSec;
+        var t = ivStart;
+        while (true) {
+          t += expSample(rng, 1.0 / lambda);
+          if (t >= effEnd) break;
+          var svc = Math.max(1, expSample(rng, obAht));
+          items.push({ id: id++, start: t, duration: svc, intervalIdx: i });
+        }
       }
     }
     return items;
@@ -2599,16 +2639,20 @@
         schedule(t + dur, 'BREAK_END', { ag: ag });
         return;
       }
-      if (ag.pendingOffPhones.length > 0) {
-        var offDur = ag.pendingOffPhones.shift();
-        setAgentState(ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
-        schedule(t + offDur, 'OFFPHONE_END', { ag: ag });
-        return;
-      }
       if (ag.pendingShiftEnd) {
+        ag.pendingOffPhones.length = 0;
         ag.pendingShiftEnd = false;
         setAgentState(ag, 'OFF_SHIFT', t);
         return;
+      }
+      if (ag.pendingOffPhones.length > 0) {
+        var offDur = ag.pendingOffPhones.shift();
+        if (ag.endSec != null && t + offDur > ag.endSec) offDur = Math.max(0, ag.endSec - t);
+        if (offDur > 0.1) {
+          setAgentState(ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
+          schedule(t + offDur, 'OFFPHONE_END', { ag: ag });
+          return;
+        }
       }
       if (agentCanTakeCall(ag, t)) {
         // Pull head of FIFO waiting queue (inbound priority)
@@ -2644,9 +2688,10 @@
           break;
         case 'SHIFT_END':
           if (p.ag.state === 'ON_CALL' || p.ag.state === 'OUTBOUND' || p.ag.state === 'BREAK' || p.ag.state === 'OFF_PHONE' ||
-              p.ag.pendingBreaks.length > 0 || p.ag.pendingOffPhones.length > 0) {
+              p.ag.pendingBreaks.length > 0) {
             p.ag.pendingShiftEnd = true;
           } else if (p.ag.state !== 'OFF_SHIFT') {
+            p.ag.pendingOffPhones.length = 0;
             setAgentState(p.ag, 'OFF_SHIFT', t);
           }
           break;
@@ -2664,8 +2709,11 @@
           break;
         case 'OFFPHONE_START':
           if (p.ag.state === 'IDLE') {
-            setAgentState(p.ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
-            schedule(t + p.dur, 'OFFPHONE_END', { ag: p.ag });
+            var directOffDur = (p.ag.endSec != null && t + p.dur > p.ag.endSec) ? Math.max(0, p.ag.endSec - t) : p.dur;
+            if (directOffDur > 0.1) {
+              setAgentState(p.ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
+              schedule(t + directOffDur, 'OFFPHONE_END', { ag: p.ag });
+            }
           } else if (p.ag.state !== 'OFF_SHIFT') {
             p.ag.pendingOffPhones.push(p.dur);
           }
@@ -3060,7 +3108,7 @@
 
     for (var r = 0; r < reps; r++) {
       var rOff = 0, rAns = 0, rAnsT = 0, rBlk = 0, rAbn = 0, rShort = 0, rAbnAfter = 0, rWaitSum = 0, rMaxW = 0;
-      var rInH = 0, rOutH = 0, rEff = 0, rObCalls = 0;
+      var rInH = 0, rOutH = 0, rEff = 0, rObOff = 0, rObCalls = 0;
       var allDaysMet = true;
       var repIntegrityErr = false;
 
@@ -3068,7 +3116,7 @@
         var day = days[d];
         var dSeed = hashSeed(seed, d, r);
         var arrStream = generateArrivalStream(day.intervals, dSeed, day.openSec, day.closeSec, simOpts);
-        var obStream = generateOutboundStream(day.intervals, dSeed, day.closeSec, ivSec);
+        var obStream = generateOutboundStream(day.intervals, dSeed, day.closeSec, ivSec, simOpts);
         var rec = (r === 0 && (d === 0 || day.date === simOpts.replayDate));
         var recCalls = (r === 0 && wantCallLogs);
         var dm = simulateDay(Object.assign({}, day, { dayIdx: d }), simOpts, arrStream, obStream, rec, recCalls);
@@ -3103,7 +3151,7 @@
         dayRepLists[d].push(dm);
         rOff += dm.offered; rAns += dm.answered; rAnsT += dm.answeredInT;
         rBlk += (dm.blocked || 0); rAbn += dm.abandoned; rShort += dm.shortAbandons; rAbnAfter += dm.abandonedAfterT;
-        rObCalls += dm.outboundCalls;
+        rObOff += (dm.outboundOffered || 0); rObCalls += dm.outboundCalls;
         if (dm.asa != null) rWaitSum += dm.asa * dm.answered;
         if (dm.maxWait > rMaxW) rMaxW = dm.maxWait;
         rInH += dm.inboundHandleSec; rOutH += dm.outboundHandleSec; rEff += dm.effectiveAgentSec;
@@ -3122,7 +3170,7 @@
       var rMet = !repIntegrityErr && K.meetsTarget({ sl: rSL.sl, answerPct: rSL.answerPct, asa: rASA }, simOpts);
       repResults.push({
         rep: r,
-        offered: rOff, answered: rAns, blocked: rBlk, abandoned: rAbn, outboundCalls: rObCalls,
+        offered: rOff, answered: rAns, blocked: rBlk, abandoned: rAbn, outboundOffered: rObOff, outboundCalls: rObCalls,
         sl: rSL.sl, answerPct: rSL.answerPct,
         blockPct: rOff > 0 ? rBlk / rOff : null,
         abandonPct: rOff > 0 ? rAbn / rOff : null,
@@ -3202,6 +3250,7 @@
         answered: summarize(list.map(function (x) { return x.answered; })).mean,
         blocked: summarize(list.map(function (x) { return x.blocked || 0; })).mean,
         abandoned: summarize(list.map(function (x) { return x.abandoned; })).mean,
+        outboundOffered: summarize(list.map(function (x) { return x.outboundOffered || 0; })).mean,
         outboundCalls: summarize(list.map(function (x) { return x.outboundCalls; })).mean,
         outboundUnfinished: summarize(list.map(function (x) { return x.outboundUnfinished || 0; })).mean,
         sl: slSum, answerPct: ansSum, asa: asaSum, blockPct: blkSum, abandonPct: abnSum,
@@ -3227,6 +3276,7 @@
       seed: seed,
       replications: reps,
       slDef: simOpts.slDef || 'A',
+      arrivalMode: String(simOpts.arrivalMode || 'poisson').toLowerCase() === 'exact' ? 'exact' : 'poisson',
       distribution: simOpts.distribution || 'exponential',
       integrityError: simIntegrityError,
       integrityStatus: simIntegrityError ? 'INTEGRITY_ERROR' : 'OK',
@@ -3236,6 +3286,7 @@
         answered: summarize(repResults.map(function (x) { return x.answered; })),
         blocked: summarize(repResults.map(function (x) { return x.blocked; })),
         abandoned: summarize(repResults.map(function (x) { return x.abandoned; })),
+        outboundOffered: summarize(repResults.map(function (x) { return x.outboundOffered || 0; })),
         outboundCalls: summarize(repResults.map(function (x) { return x.outboundCalls; })),
         sl: slStats,
         answerPct: summarize(repResults.map(function (x) { return x.answerPct; })),
@@ -3860,7 +3911,7 @@
       totalBreakMin = rules.shortBreak1Min + rules.lunchMin + rules.shortBreak2Min;
     }
     var totalBreakSec = totalBreakMin * 60;
-    var shiftSpanHours = settings.paidBreaks ? prodHours : (prodHours + totalBreakMin / 60);
+    var shiftSpanHours = prodHours;
     var shiftDurSec = Math.round(shiftSpanHours * 3600 / 1800) * 1800; // snap to 30m grid
     if (shiftDurSec < 1800) shiftDurSec = 1800;
 
@@ -6306,7 +6357,7 @@
       shortBreak1Min: 15,
       lunchMin: 30,
       shortBreak2Min: 15,
-      paidBreaks: false,
+      paidBreaks: true,
       weeklyOffDays: 2,
       consecutiveOffDays: false,
       businessDays: [true, true, true, true, true, true, true],
@@ -6316,6 +6367,7 @@
       weeklyRosterHCOverride: 0,
       replications: 20,
       seed: 202601,
+      arrivalMode: 'poisson',
       distribution: 'exponential',
       lognormalCV: 0.6,
       drainSec: 3600,
@@ -6733,8 +6785,10 @@
         };
       });
       var simOpts = {
+        model: targetSettings.model,
         replications: targetSettings.replications,
         seed: targetSettings.seed,
+        arrivalMode: targetSettings.arrivalMode || 'poisson',
         distribution: targetSettings.distribution,
         lognormalCV: targetSettings.lognormalCV,
         drainSec: targetSettings.drainSec,
@@ -7332,9 +7386,9 @@
           el('input', { type: 'checkbox', checked: s.minStaffEnabled, onchange: function (e) { s.minStaffEnabled = e.target.checked; recomputePlan(true, 'Minimum staffing floor toggled'); renderSettings(); } }),
           'Enable minimum staffing floor'
         ]),
-        el('label', { class: 'check-row' }, [
-          el('input', { type: 'checkbox', checked: s.paidBreaks, onchange: function (e) { s.paidBreaks = e.target.checked; recomputePlan(true, 'Paid breaks mode toggled'); renderSettings(); } }),
-          'Breaks included inside productive shift hours'
+        el('label', { class: 'check-row', title: 'Breaks are always paid and included inside productive shift hours.' }, [
+          el('input', { type: 'checkbox', checked: true, disabled: true, onchange: function (e) { e.target.checked = true; s.paidBreaks = true; } }),
+          'Breaks included inside productive shift hours (always paid)'
         ])
       ]),
       el('div', { class: 'grid grid-4' }, [
@@ -7475,6 +7529,10 @@
       el('div', { class: 'grid grid-4' }, [
         numField('Replications', 'replications', null, 1, 'Use 40–100 for tight CI.', 1, 500),
         numField('Random seed', 'seed', null, 1, 'Identical seed = identical output.', 1, 999999999),
+        selField('Arrival generation', 'arrivalMode', [
+          ['poisson', 'Poisson random (forecast variance)'],
+          ['exact', 'Exact CSV volume (match sheet counts)']
+        ], 'Poisson tests random arrival swings around forecast; Exact places the exact CSV call count per interval.'),
         selField('Service time distribution', 'distribution', [
           ['exponential', 'Exponential (memoryless)'],
           ['lognormal', 'Lognormal (heavy tail)']
@@ -7845,8 +7903,8 @@
 
     // 12 Main KPIs
     var kpiRow = el('div', { class: 'kpi-grid' }, [
-      makeKpi('Offered', fmtNum(dispOff, 0), srcTag + ' · OB excl.', null, 'Inbound offered calls only. Outbound workload is excluded from inbound offered and answered.'),
-      makeKpi('Answered', fmtNum(dispAns, 0), srcTag, null, 'Inbound answered calls.'),
+      makeKpi('Offered', fmtNum(dispOff, 0), srcTag + (useSim ? (' · CSV ' + fmtNum(wOff, 0)) : '') + ' · OB excl.', null, 'Inbound offered calls only. In Poisson mode, DES offered varies randomly around CSV volume; switch Arrival generation to Exact CSV volume in Settings to match sheet counts.'),
+      makeKpi('Answered', fmtNum(dispAns, 0), srcTag, null, 'Inbound answered calls (always ≤ simulated offered within the same simulation run).'),
       showBlockedKpi
         ? makeKpi('Blocked', fmtNum(dispBlk, 0), srcTag + ' · Abn ' + fmtNum(dispAbn, 0), null, 'Erlang B calls rejected immediately with zero wait and no queue entry.')
         : makeKpi('Abandoned', fmtNum(dispAbn, 0), srcTag, null, 'Inbound callers reaching max patience limit.'),
@@ -7887,8 +7945,9 @@
     ]));
 
     if (sim && !isHcBlocked) {
+      var arrTag = sim.arrivalMode === 'exact' ? 'exact CSV volume' : 'Poisson random arrivals';
       root.appendChild(el('div', { class: 'notice ' + (sim.integrityError ? 'notice-err' : (sim.lowConfidence ? 'notice-warn' : '')) }, [
-        el('span', { text: 'Simulation summary (seed ' + sim.seed + ', ' + sim.distribution + ', status ' + (sim.integrityStatus || 'OK') + '): SL P10 ' + fmtPct(sim.overall.sl.p10) + ' · P50 ' + fmtPct(sim.overall.sl.p50) + ' · P90 ' + fmtPct(sim.overall.sl.p90) + ' · ' + sim.confidenceNote + ' ' + sim.disclaimer })
+        el('span', { text: 'Simulation summary (seed ' + sim.seed + ', ' + arrTag + ', ' + sim.distribution + ', status ' + (sim.integrityStatus || 'OK') + '): SL P10 ' + fmtPct(sim.overall.sl.p10) + ' · P50 ' + fmtPct(sim.overall.sl.p50) + ' · P90 ' + fmtPct(sim.overall.sl.p90) + ' · ' + sim.confidenceNote + ' ' + sim.disclaimer })
       ]));
     }
 
@@ -7981,17 +8040,23 @@
       var obHasData = (d.outboundVolume || 0) > 0 && (d.outboundHours || 0) > 0;
       var obAhtVal = obHasData ? (d.outboundAHT != null ? d.outboundAHT : (d.outboundHours * 3600 / d.outboundVolume)) : 0;
       var obHandledShow = (sm && !STATE.simOutdated && obHasData) ? sm.outboundCalls : null;
+      var obSimOffShow = (sm && !STATE.simOutdated && obHasData && sm.outboundOffered != null) ? sm.outboundOffered : null;
+      var ibSimOffShow = (sm && !STATE.simOutdated && !d.hcBlocked && sm.offered != null) ? sm.offered : null;
+      var ibSimAnsShow = (sm && !STATE.simOutdated && !d.hcBlocked && sm.answered != null) ? sm.answered : null;
       var obUnfin = (sm && !STATE.simOutdated && sm.outboundUnfinished != null) ? sm.outboundUnfinished : 0;
       var obDefHrs = d.unallocatedOutboundHours || 0;
       var obHandledTitle = obHandledShow != null
-        ? ('Simulated mean OB handled' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : ''))
+        ? ('Simulated mean OB handled (vs ' + (obSimOffShow != null ? obSimOffShow.toFixed(1) : '—') + ' simulated OB offered)' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : ''))
         : (obHasData
           ? ('Run simulation to view simulated OB handled count.' + (obDefHrs > 0.01 ? ' Analytical IB-first priority deferred ' + obDefHrs.toFixed(1) + 'h OB.' : ''))
           : 'No outbound volume with AHT uploaded for this day.');
       var dailyGap = d.hcBlocked ? null : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
       var gapCls = d.hcBlocked ? 'muted' : (dailyGap > 0 ? 'txt-met' : (dailyGap < 0 ? 'txt-miss' : 'muted'));
       dExportRows.push([
-        d.date, d.offered, Number(d.aht.toFixed(1)), Number(d.workloadHours.toFixed(2)),
+        d.date, d.offered,
+        ibSimOffShow != null ? Number(ibSimOffShow.toFixed(1)) : '',
+        ibSimAnsShow != null ? Number(ibSimAnsShow.toFixed(1)) : '',
+        Number(d.aht.toFixed(1)), Number(d.workloadHours.toFixed(2)),
         d.dailyReqHC, d.dailySchedHC, dailyGap != null ? dailyGap : '', Number(d.availPeak.toFixed(2)),
         slShow != null ? Number((slShow * 100).toFixed(2)) : '',
         asaShow != null ? Number(asaShow.toFixed(2)) : '',
@@ -8000,11 +8065,14 @@
         (d.hcBlocked ? 'BLOCKED' : (d.targetMet ? 'MET' : 'MISS')) + ' (' + fmtPct(d.callWeightedAchPct, 0) + ')',
         driverTxt,
         d.outboundVolume || 0, Number(obAhtVal.toFixed(1)), Number((d.outboundHours || 0).toFixed(2)),
+        obSimOffShow != null ? Number(obSimOffShow.toFixed(1)) : '',
         obHandledShow != null ? Number(obHandledShow.toFixed(1)) : ''
       ]);
       var tr = el('tr', { class: d.targetMet ? '' : 'row-miss' }, [
         el('td', { class: 'num', text: d.date }),
-        el('td', { class: 'num right', text: fmtNum(d.offered, 0) }),
+        el('td', { class: 'num right', text: fmtNum(d.offered, 0), title: 'Uploaded CSV inbound volume.' }),
+        el('td', { class: 'num right', text: ibSimOffShow != null ? fmtNum(ibSimOffShow, 0) : '—', title: 'Simulated mean inbound offered (' + (sim && sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ').' }),
+        el('td', { class: 'num right', text: ibSimAnsShow != null ? fmtNum(ibSimAnsShow, 0) : '—', title: 'Simulated mean inbound answered (always ≤ Sim Off).' }),
         el('td', { class: 'num right', text: fmtSec(d.aht, 0) }),
         el('td', { class: 'num right', text: d.workloadHours.toFixed(1) + 'h' }),
         el('td', { class: 'num right', text: d.dailyReqHC, title: 'Daily required scheduled HC (includes IB + OB workload).' }),
@@ -8017,9 +8085,10 @@
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(occShow) }),
         el('td', { class: 'right' }, [el('span', { class: d.targetMet ? 'st-met' : 'st-miss', text: d.hcBlocked ? 'BLOCKED' : ((d.targetMet ? 'MET' : 'MISS') + ' · ' + fmtPct(d.callWeightedAchPct, 0)) })]),
         el('td', { class: 'muted', text: driverTxt }),
-        el('td', { class: 'num right', text: fmtNum(d.outboundVolume || 0, 0) }),
+        el('td', { class: 'num right', text: fmtNum(d.outboundVolume || 0, 0), title: 'Uploaded CSV outbound volume.' }),
         el('td', { class: 'num right', text: obHasData ? fmtSec(obAhtVal, 0) : '—' }),
         el('td', { class: 'num right', text: (d.outboundHours || 0).toFixed(1) + 'h' }),
+        el('td', { class: 'num right', text: obSimOffShow != null ? fmtNum(obSimOffShow, 0) : '—', title: 'Simulated mean outbound offered (' + (sim && sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ').' }),
         el('td', { class: 'num right', text: obHandledShow != null ? fmtNum(obHandledShow, 0) : '—', title: obHandledTitle })
       ]);
       return tr;
@@ -8027,19 +8096,22 @@
     root.appendChild(el('div', { class: 'panel' + (STATE.resultsOutdated ? ' panel-stale' : '') }, [
       el('div', { class: 'panel-head' }, [
         el('h2', { class: 'panel-title', text: 'Daily Results Table' + (STATE.resultsOutdated ? ' · OUT OF DATE' : '') }),
-        el('span', { class: 'muted', text: 'Showing ' + (useSim ? 'simulated means' : 'analytical values') + ' · IB-first priority: max capacity allocated to IB, then OB' })
+        el('span', { class: 'muted', text: 'Showing ' + (useSim ? 'simulated means (' + (sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ')' : 'analytical values') + ' · IB-first priority: max capacity allocated to IB, then OB' })
       ]),
       buildPagedTable({
         id: 'daily-results',
         headers: [
-          { label: 'Date', cls: '' }, { label: 'Volume', cls: 'right' }, { label: 'AHT', cls: 'right' },
+          { label: 'Date', cls: '' }, { label: 'IB Vol (CSV)', cls: 'right' },
+          { label: 'Sim Off', cls: 'right' }, { label: 'Sim Ans', cls: 'right' },
+          { label: 'AHT', cls: 'right' },
           { label: 'Workload', cls: 'right' }, { label: 'Required', cls: 'right' }, { label: 'Scheduled', cls: 'right' },
           { label: 'Gap', cls: 'right' },
           { label: 'Avail Peak', cls: 'right' }, { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
           { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
           { label: 'Achievement', cls: 'right' }, { label: 'Primary Driver', cls: '' },
-          { label: 'OB Vol', cls: 'right' }, { label: 'OB AHT', cls: 'right' },
-          { label: 'OB Workload', cls: 'right' }, { label: 'OB Handled', cls: 'right' }
+          { label: 'OB Vol (CSV)', cls: 'right' }, { label: 'OB AHT', cls: 'right' },
+          { label: 'OB Workload', cls: 'right' }, { label: 'Sim OB Off', cls: 'right' },
+          { label: 'OB Handled', cls: 'right' }
         ],
         rowNodes: dRows,
         exportRows: dExportRows,
@@ -8369,11 +8441,12 @@
     ivList.sort();
 
     // Summary KPIs for selected day (Replication 1)
+    var csvRefDay = (STATE.evalRes && STATE.evalRes.days) ? STATE.evalRes.days.find(function (dd) { return dd.date === sq.date; }) : null;
     root.appendChild(el('div', { class: 'kpi-grid' }, [
-      makeKpi('Offered (IN)', fmtNum(m.offered || 0, 0), 'Rep 1 · ' + sq.date),
-      makeKpi('Answered (IN)', fmtNum(m.answered || 0, 0), 'Handled by agents'),
+      makeKpi('Offered (IN)', fmtNum(m.offered || 0, 0), 'Rep 1 · ' + sq.date + (csvRefDay ? (' · CSV ' + fmtNum(csvRefDay.offered, 0)) : '')),
+      makeKpi('Answered (IN)', fmtNum(m.answered || 0, 0), 'Handled by agents (≤ Rep 1 offered)'),
       makeKpi('Abandoned', fmtNum(m.abandoned || 0, 0), 'Short abn: ' + fmtNum(m.shortAbandons || 0, 0) + (((m.blocked || 0) > 0 || STATE.settings.model === 'ERLANG_B') ? ' · Blocked: ' + fmtNum(m.blocked || 0, 0) : '')),
-      makeKpi('OB Offered / Done', fmtNum(m.outboundOffered || 0, 0) + ' / ' + fmtNum(m.outboundCalls || 0, 0), (m.outboundUnfinished || 0) > 0 ? m.outboundUnfinished + ' unfinished' : 'All handled'),
+      makeKpi('OB Offered / Done', fmtNum(m.outboundOffered || 0, 0) + ' / ' + fmtNum(m.outboundCalls || 0, 0), (csvRefDay ? ('CSV ' + fmtNum(csvRefDay.outboundVolume || 0, 0) + ' · ') : '') + ((m.outboundUnfinished || 0) > 0 ? m.outboundUnfinished + ' unfinished' : 'All handled')),
       makeKpi('Rep 1 SL', fmtPct(m.sl), 'Def ' + STATE.settings.slDef + ' · T=' + (STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20) + 's'),
       makeKpi('Rep 1 ASA', fmtSec(m.asa), 'Max wait ' + fmtSec(m.maxWait))
     ]));
@@ -8670,7 +8743,7 @@
       el('div', { class: 'panel-head' }, [
         el('div', null, [
           el('h2', { class: 'panel-title', text: 'Simulated Agents — Daily Summary (Rep 1 · ' + sa.date + ')' }),
-          el('p', { class: 'panel-sub', text: 'Click an Agent ID to filter the exact timeline above, or review total calls handled, logged time breakdown (H:MM:SS), and occupancy.' })
+          el('p', { class: 'panel-sub', text: 'Click an Agent ID to filter the exact timeline above. Breaks are always paid and included inside the productive shift span; active calls finish non-preemptively after shift end (deferred off-phone shrinkage never starts after shift end).' })
         ]),
         sumCountTag
       ]),
@@ -9401,14 +9474,17 @@
    * ========================================================================= */
   function exportResultsCSV(days) {
     if (STATE.evalRes && STATE.evalRes.hcBlocked) { showNotice('Export blocked: resolve DAILY_POOL HC ambiguity first.', 'err'); return; }
-    var headers = ['Date', 'Offered', 'AHT_s', 'Workload_h', 'Req_Daily_HC', 'Sched_Daily_HC', 'Gap_Daily_HC', 'Avail_Peak', 'SL_Def', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'Outbound_Vol', 'Outbound_AHT_s', 'Outbound_Workload_h', 'Outbound_Handled'];
+    var headers = ['Date', 'IB_Vol_CSV', 'Sim_Offered', 'Sim_Answered', 'AHT_s', 'Workload_h', 'Req_Daily_HC', 'Sched_Daily_HC', 'Gap_Daily_HC', 'Avail_Peak', 'SL_Def', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'OB_Vol_CSV', 'Outbound_AHT_s', 'Outbound_Workload_h', 'Sim_OB_Offered', 'Outbound_Handled'];
     var sim = STATE.simRes && !STATE.simOutdated ? STATE.simRes : null;
     var rows = days.map(function (d, idx) {
       var sm = sim && sim.daySummaries && sim.daySummaries[idx] ? sim.daySummaries[idx] : null;
       var obAht = d.outboundAHT != null ? d.outboundAHT : (d.outboundVolume > 0 ? d.outboundHours * 3600 / d.outboundVolume : 0);
+      var simOff = (sm && !d.hcBlocked && sm.offered != null) ? sm.offered.toFixed(1) : '';
+      var simAns = (sm && !d.hcBlocked && sm.answered != null) ? sm.answered.toFixed(1) : '';
+      var simObOff = (sm && d.outboundVolume > 0 && d.outboundHours > 0 && sm.outboundOffered != null) ? sm.outboundOffered.toFixed(1) : '';
       var obHandled = (sm && d.outboundVolume > 0 && d.outboundHours > 0) ? sm.outboundCalls.toFixed(1) : '';
       var dailyGap = d.hcBlocked ? '' : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
-      return [d.date, d.offered, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, dailyGap, d.availPeak.toFixed(2), STATE.settings.slDef, d.sl != null ? d.sl.toFixed(4) : '', d.asa != null ? d.asa.toFixed(2) : '', d.answerPct != null ? d.answerPct.toFixed(4) : '', d.abandonPct != null ? d.abandonPct.toFixed(4) : '', d.inboundOccupancy != null ? d.inboundOccupancy.toFixed(4) : '', d.totalOccupancy != null ? d.totalOccupancy.toFixed(4) : '', d.targetMet ? 'MET' : 'MISS', d.intervalAchPct != null ? d.intervalAchPct.toFixed(4) : '', d.callWeightedAchPct != null ? d.callWeightedAchPct.toFixed(4) : '', d.outboundVolume, obAht.toFixed(1), (d.outboundHours || 0).toFixed(2), obHandled];
+      return [d.date, d.offered, simOff, simAns, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, dailyGap, d.availPeak.toFixed(2), STATE.settings.slDef, d.sl != null ? d.sl.toFixed(4) : '', d.asa != null ? d.asa.toFixed(2) : '', d.answerPct != null ? d.answerPct.toFixed(4) : '', d.abandonPct != null ? d.abandonPct.toFixed(4) : '', d.inboundOccupancy != null ? d.inboundOccupancy.toFixed(4) : '', d.totalOccupancy != null ? d.totalOccupancy.toFixed(4) : '', d.targetMet ? 'MET' : 'MISS', d.intervalAchPct != null ? d.intervalAchPct.toFixed(4) : '', d.callWeightedAchPct != null ? d.callWeightedAchPct.toFixed(4) : '', d.outboundVolume, obAht.toFixed(1), (d.outboundHours || 0).toFixed(2), simObOff, obHandled];
     });
     downloadText('queuelab-results.csv', DT.toCsv(headers, rows), 'text/csv;charset=utf-8');
   }
@@ -9544,6 +9620,7 @@
       try {
         var cfg = JSON.parse(String(ev.target.result || '{}'));
         if (cfg.settings) Object.assign(STATE.settings, cfg.settings);
+        STATE.settings.paidBreaks = true;
         if (cfg.dayInputs && Array.isArray(cfg.dayInputs)) {
           STATE.dayInputs = cfg.dayInputs;
           STATE.baseDayInputs = cloneDays(cfg.dayInputs);
@@ -10170,7 +10247,7 @@
     var smpPlan = SC.buildPlan(smpIng.dayInputs, { model: 'ERLANG_AMAX', hcMode: 'DAILY_POOL', intervalSec: 1800, slDef: 'A', targetMode: 'SLA_ASA', targetSL: 0.8, targetSLSec: 20, targetASA: 20, targetAnswer: 0.9, shortAbandonSec: 5, shrinkage: 0.12, absenteeism: 0.05, adherence: 0.92, defaultMaxPatience: 180, productiveHours: 7.5, breaks: [{ name: 'Break 1', min: 15 }, { name: 'Lunch', min: 30 }, { name: 'Break 2', min: 15 }], weeklyOffDays: 2, businessDays: [true, true, true, true, true, true, true] });
     var smpSim = D.runSimulation(smpPlan.evalRes.days, { model: 'ERLANG_AMAX', intervalSec: 1800, slDef: 'A', targetSL: 0.8, targetSLSec: 20, targetASA: 20, targetAnswer: 0.9, shortAbandonSec: 5, replications: 1, seed: 202601, distribution: 'exponential', drainSec: 3600 });
     var tl = smpSim.callLogs['2026-10-05'] ? smpSim.callLogs['2026-10-05'].agentTimeline : [];
-    push('AUDIT 11', 'Deterministic 2026-10-05 Agent Queue timeline count (raw sample)', '3010 rows', tl.length + ' rows', 'exact', tl.length === 3010);
+    push('AUDIT 11', 'Deterministic 2026-10-05 Agent Queue timeline count (raw sample, paid breaks)', '2867 rows', tl.length + ' rows', 'exact', tl.length === 2867);
 
     // AUDIT 12: DAILY_POOL ambiguity BLOCKS roster calculation until resolved
     var ambOk = hcPlanPool.hcBlocked === true && hcPlanPool.roster.hcBlocked === true && hcPlanPool.roster.valid === false &&
@@ -10236,10 +10313,10 @@
     var avDiff = (c100['Available'] || 0) - (c40['Available'] || 0);
     var opDiff = (c100['Off-Phone'] || 0) - (c40['Off-Phone'] || 0);
     var cons15Ok = internalConsOk(smpSim) && internalConsOk(smpSim40);
-    var rec15Ok = tl.length === 3010 && tl40.length === 2928 && (tl.length - tl40.length) === 82 &&
-      obDiff === 60 && inDiff === -5 && avDiff === 20 && opDiff === 7 && cons15Ok &&
+    var rec15Ok = tl.length === 2867 && tl40.length === 2760 && (tl.length - tl40.length) === 107 &&
+      obDiff === 60 && inDiff === -4 && avDiff === 48 && opDiff === 3 && cons15Ok &&
       smpSim.callLogs['2026-10-05'].metrics.outboundOffered === 100 && smpSim40.callLogs['2026-10-05'].metrics.outboundOffered === 40;
-    push('AUDIT 15', 'Agent Queue 82-row difference reconciles exactly (OB=100->3010 vs OB=40->2928)', '3010-2928=82 (OB:60 IN:-5 Av:20 Off:7, cons=true)', tl.length + '-' + tl40.length + '=' + (tl.length - tl40.length) + ' (OB:' + obDiff + ' IN:' + inDiff + ' Av:' + avDiff + ' Off:' + opDiff + ', cons=' + cons15Ok + ')', 'exact', rec15Ok);
+    push('AUDIT 15', 'Agent Queue 107-row difference reconciles exactly (OB=100->2867 vs OB=40->2760, paid breaks)', '2867-2760=107 (OB:60 IN:-4 Av:48 Off:3, cons=true)', tl.length + '-' + tl40.length + '=' + (tl.length - tl40.length) + ' (OB:' + obDiff + ' IN:' + inDiff + ' Av:' + avDiff + ' Off:' + opDiff + ', cons=' + cons15Ok + ')', 'exact', rec15Ok);
 
     // AUDIT 16: OOXML XLSX binary integrity, cell types, special chars & formula protection
     var xHdrs = ['Date', 'Num', 'Special&<Text', 'Formula'];
