@@ -711,6 +711,8 @@
       gap: 14px;
       flex-wrap: wrap;
     }
+    .results-stale { opacity: 0.55; filter: grayscale(0.7); }
+    .source-switch { margin: 0 0 10px; align-items: center; flex-wrap: wrap; }
     .panel-stale {
       border-color: rgba(242, 169, 0, 0.5);
     }
@@ -7203,6 +7205,9 @@
     schedCompliance: { week: 'ALL', status: 'ALL', query: '' },
     calc: getDefaultCalc(),
     settings: getDefaultSettings(),
+    resultsSource: 'PLAN',
+    heatMetric: null,
+    patienceMinutes: false,
     modelValidation: null,
     testResults: null,
     vbaAudit: null,
@@ -7242,6 +7247,9 @@
     STATE.selectedDayIdx = 0;
     STATE.scenario = getDefaultScenario();
     STATE.scenarioSimRes = null;
+    STATE.resultsSource = 'PLAN';
+    STATE.heatMetric = null;
+    STATE.patienceMinutes = false;
     STATE.replay = { idx: 0, playing: false, speed: 10, timer: null, snapshot: null };
     STATE.simQueue = { date: null, type: 'ALL', status: 'ALL', interval: 'ALL', query: '' };
     STATE.simAgents = { date: null, agentId: 'ALL', state: 'ALL', interval: 'ALL', query: '', summaryQuery: '' };
@@ -7353,6 +7361,7 @@
       STATE.resultsOutdated = true;
       STATE.simOutdated = true;
       STATE.outdatedReason = typeof reason === 'string' ? reason : 'Settings or data changed';
+      STATE.scenarioSimRes = null; // simulated on inputs that no longer hold
     }
     updateChrome();
   }
@@ -7373,6 +7382,8 @@
     STATE.baselineRoster = null;
     STATE.simRes = null;
     STATE.simOutdated = false;
+    STATE.resultsSource = 'PLAN';
+    STATE.patienceMinutes = false;
     STATE.bestOfN = null;
     STATE.selectedDayIdx = 0;
     STATE.tablePages = {};
@@ -7684,6 +7695,9 @@
         replayDate: targetDays[STATE.selectedDayIdx] ? targetDays[STATE.selectedDayIdx].date : null
       };
       var simRev = inputRev;
+      // The plan and settings of this run travel with its result, so later edits cannot relabel it
+      var run = { settings: JSON.parse(JSON.stringify(targetSettings)), evalRes: STATE.evalRes,
+        reqHC: STATE.roster ? STATE.roster.reqWeeklyHC : null, rosterHC: STATE.roster ? STATE.roster.rosterHC : null };
       runJob('SIM', { days: daysPayload, opts: simOpts }, function (res) {
         var stale = inputRev !== simRev;
         if (isScenario) {
@@ -7691,7 +7705,9 @@
           showNotice(res.integrityError ? 'Scenario simulation INTEGRITY ERROR: realized occupancy exceeded 100%.' : ('Scenario simulation complete (' + res.replications + ' reps, mean SL ' + fmtPct(res.overall.sl.mean) + ').'), res.integrityError ? 'err' : 'ok');
           switchView('results');
         } else {
+          res.run = run;
           STATE.simRes = res;
+          STATE.resultsSource = 'SIM';
           STATE.simOutdated = stale;
           STATE.resultsOutdated = stale;
           STATE.outdatedReason = stale ? 'Inputs changed while the simulation was running' : '';
@@ -7885,7 +7901,8 @@
     return svg;
   }
 
-  function chartOccupancySVG(day) {
+  function chartOccupancySVG(day, set) {
+    set = set || STATE.settings;
     var ivs = day.intervals || [];
     var W = 540, H = 190, padL = 42, padR = 12, padT = 16, padB = 30;
     var pw = W - padL - padR, ph = H - padT - padB;
@@ -7896,8 +7913,8 @@
       svg.appendChild(svgEl('line', { x1: padL, y1: gy, x2: W - padR, y2: gy, stroke: '#24242A' }));
       svg.appendChild(svgEl('text', { x: padL - 6, y: gy + 3, fill: '#A7A7B0', 'font-size': 9.5, 'text-anchor': 'end', 'font-family': 'monospace', text: Math.round(val * 100) + '%' }));
     }
-    if (STATE.settings.occCapEnabled) {
-      var cy = padT + ph - K.clamp(STATE.settings.occCap, 0, 1) * ph;
+    if (set.occCapEnabled) {
+      var cy = padT + ph - K.clamp(set.occCap, 0, 1) * ph;
       svg.appendChild(svgEl('line', { x1: padL, y1: cy, x2: W - padR, y2: cy, stroke: '#F2A900', 'stroke-width': 1.2, 'stroke-dasharray': '5 3' }));
     }
     var inPts = [], totPts = [];
@@ -7948,7 +7965,151 @@
     return svg;
   }
 
-  function buildHeatmapTable(days, mode) {
+  /* =========================================================================
+   * RESULTS SOURCE MODEL: every Results number comes from one source, the plan
+   * or one simulation run (with the plan and settings that run used).
+   * ========================================================================= */
+  function resultsContext(src) {
+    var sim = STATE.simRes, run = sim && sim.run;
+    var blocked = Boolean(!STATE.evalRes || STATE.evalRes.hcBlocked || (STATE.roster && STATE.roster.hcBlocked));
+    var now = { settings: STATE.settings, evalRes: STATE.evalRes, reqHC: STATE.roster ? STATE.roster.reqWeeklyHC : null, rosterHC: STATE.roster ? STATE.roster.rosterHC : null };
+    src = (src || STATE.resultsSource) === 'SIM' && sim && !blocked ? 'SIM' : 'PLAN';
+    var ctx = src === 'SIM' && run ? run : now;
+    // A run that no longer matches the current plan is never set beside current plan figures
+    var valid = sim && !blocked && (src === 'SIM' || !STATE.simOutdated) ? sim : null;
+    return { src: src, ctx: ctx, sim: valid, blocked: blocked, stale: Boolean(src === 'SIM' && STATE.simOutdated) };
+  }
+
+  function buildResultsModel(src, ctx, sim) {
+    var s = ctx.settings, isSim = src === 'SIM';
+    var tm = targetModeOf(s.targetMode);
+    var days = ctx.evalRes.days.map(function (d, di) {
+      var sm = isSim && sim ? sim.daySummaries[di] : null;
+      var t = { targetMode: s.targetMode, targetSL: d.targetSL, targetASA: d.targetASA, targetAnswer: d.targetAnswer };
+      var callsAll = 0, callsMet = 0, ivMet = 0, ivActive = 0;
+      var ivs = d.intervals.map(function (p, i) {
+        var v;
+        if (sm) {
+          var x = sm.intervals[i];
+          v = { calls: x.offered, answered: x.answered, abandoned: x.abandoned, sl: x.sl, ans: x.answerPct, asa: x.asa,
+            occ: x.totalOccupancy, inOcc: x.inboundOccupancy, effIn: x.effectiveInboundAgents, overloaded: false };
+          v.met = v.calls > 0 ? K.meetsTarget({ sl: v.sl, answerPct: v.ans, asa: v.asa }, t) && !x.integrityError
+            : (p.reqEffInbound == null || v.effIn >= p.reqEffInbound - 1e-6);
+        } else {
+          var m = p.metrics;
+          v = { calls: p.calls, answered: p.calls * (m.pAnswer || 0), abandoned: p.calls * (m.pAbandon || 0), sl: m.sl, ans: m.answerPct, asa: m.asa,
+            occ: p.capacity.totalOccupancy, inOcc: p.capacity.inboundOccupancy, effIn: p.effectiveInboundAgents, overloaded: Boolean(p.overloaded), met: p.targetMet };
+        }
+        v.label = p.label; v.plan = p; v.req = p.reqEffInbound;
+        v.gap = p.reqEffInbound != null ? v.effIn - p.reqEffInbound : null;
+        v.active = v.calls > 0 || p.reqEffInbound > 0;
+        if (v.active) { ivActive++; if (v.met) ivMet++; }
+        if (v.calls > 0) { callsAll += v.calls; if (v.met) callsMet += v.calls; }
+        return v;
+      });
+      var r = { d: d, date: d.date, intervals: ivs, ivMet: ivMet, ivActive: ivActive, callsAll: callsAll, callsMet: callsMet,
+        ivAch: ivActive > 0 ? ivMet / ivActive : null, cwPct: callsAll > 0 ? callsMet / callsAll : null };
+      if (sm) {
+        r.offered = sm.offered; r.answered = sm.answered; r.abandoned = sm.abandoned; r.sl = sm.sl.mean; r.asa = sm.asa.mean; r.ans = sm.answerPct.mean;
+        r.abnPct = sm.abandonPct.mean; r.occ = sm.totalOccupancy.mean; r.inOcc = sm.inboundOccupancy.mean; r.reliab = sm.hitRate;
+        r.met = d.closed ? true : (!sm.integrityError && (sm.offered > 0 ? K.meetsTarget({ sl: r.sl, asa: r.asa, answerPct: r.ans }, t) : true));
+      } else {
+        r.offered = d.offered; r.answered = d.overloaded ? null : d.answered; r.abandoned = d.abandoned; r.sl = d.sl; r.asa = d.asa; r.ans = d.answerPct;
+        r.abnPct = d.abandonPct; r.occ = d.totalOccupancy; r.inOcc = d.inboundOccupancy; r.reliab = null;
+        r.met = d.targetMet;
+      }
+      return r;
+    });
+
+    var w = { offered: 0, answered: 0, abandoned: 0, blocked: 0, overloaded: false };
+    var dMet = 0, dTotal = 0, iMet = 0, iTotal = 0, cMet = 0, cTotal = 0;
+    var inH = 0, outH = 0, eff = 0, ansT = 0, sh = 0, af = 0, wait = 0, ans = 0, reqPk = 0, schedPk = 0, reqD = 0, schedD = 0;
+    days.forEach(function (r) {
+      var d = r.d;
+      if (r.offered > 0 || d.reqPeak > 0) { dTotal++; if (r.met) dMet++; }
+      iMet += r.ivMet; iTotal += r.ivActive; cMet += r.callsMet; cTotal += r.callsAll;
+      if (d.reqPeak > reqPk) reqPk = d.reqPeak;
+      if (d.schedPeak > schedPk) schedPk = d.schedPeak;
+      reqD += d.dailyReqHC; schedD += d.dailySchedHC;
+      w.offered += d.offered; ans += d.answered; w.abandoned += d.abandoned; if (d.overloaded) w.overloaded = true;
+      inH += d.workloadHours * 3600; outH += d.outboundHours * 3600;
+      if (d.totalOccupancy > 0) eff += (d.workloadHours + d.outboundHours) * 3600 / d.totalOccupancy;
+      if (d.asa != null) wait += d.asa * d.answered;
+      d.intervals.forEach(function (iv) {
+        ansT += iv.calls * (iv.metrics.pAnsInT || 0);
+        sh += iv.calls * (iv.metrics.pShortAbn || 0);
+        af += iv.calls * (iv.metrics.pAbnAfterT || 0);
+      });
+    });
+    if (isSim && sim) {
+      var o = sim.overall;
+      w = { offered: o.offered.mean, answered: o.answered.mean, abandoned: o.abandoned.mean, blocked: o.blocked ? o.blocked.mean : 0,
+        sl: o.sl.mean, asa: o.asa.mean, ans: o.answerPct.mean, abnPct: o.abandonPct.mean,
+        occ: (o.rawTotalOccupancy && o.rawTotalOccupancy.mean != null) ? o.rawTotalOccupancy.mean : o.totalOccupancy.mean, inOcc: o.inboundOccupancy.mean };
+    } else {
+      var sl = K.computeServiceLevel(s.slDef, w.offered, ans, ansT, sh, af);
+      w.answered = w.overloaded ? null : ans;
+      w.sl = sl.sl;
+      w.ans = w.overloaded ? null : sl.answerPct;
+      w.asa = ans > 0 && !w.overloaded ? wait / ans : null;
+      w.abnPct = w.offered > 0 ? w.abandoned / w.offered : null;
+      w.occ = eff > 0 ? (inH + outH) / eff : null;
+      w.inOcc = eff > 0 ? inH / eff : null;
+    }
+    return { src: src, mode: tm, settings: s, days: days, week: w,
+      planTotals: { reqPeak: reqPk, schedPeak: schedPk, reqDaily: reqD, schedDaily: schedD, csvOffered: days.reduce(function (n, r) { return n + r.d.offered; }, 0) },
+      ach: {
+        daily: { met: dMet, total: dTotal, pct: dTotal > 0 ? dMet / dTotal : null },
+        interval: { met: iMet, total: iTotal, missed: iTotal - iMet, pct: iTotal > 0 ? iMet / iTotal : null },
+        callWeighted: { metCalls: cMet, totalCalls: cTotal, missedCalls: cTotal - cMet, pct: cTotal > 0 ? cMet / cTotal : null }
+      } };
+  }
+
+  /* Data warnings that change how the results read; none of them blocks the import */
+  function patienceWarnings(dayInputs, settings) {
+    var vals = [];
+    (dayInputs || []).forEach(function (d) {
+      d.intervals.forEach(function (iv) { if (iv.calls > 0 && iv.maxPatience != null && isFinite(iv.maxPatience)) vals.push(Number(iv.maxPatience)); });
+    });
+    var out = { msgs: [], minutes: false };
+    if (!vals.length || (settings.model && settings.model !== 'ERLANG_AMAX')) return out;
+    var T = settings.targetSLSec != null ? settings.targetSLSec : 20, sT = settings.shortAbandonSec != null ? settings.shortAbandonSec : 5;
+    var share = function (lim) { return vals.filter(function (v) { return v <= lim; }).length / vals.length; };
+    var pc = function (x) { return (x < 0.01 ? '<1' : Math.round(x * 100)) + '%'; };
+    var a = share(T), b = share(sT);
+    if (a > 0) out.msgs.push('Max patience ≤ SL seconds (' + T + 's) in ' + pc(a) + ' of rows: SLA will equal Answer % there.');
+    if (b > 0) out.msgs.push('Max patience ≤ short-abandon threshold (' + sT + 's) in ' + pc(b) + ' of rows: those abandons are excluded as short abandons.');
+    var sorted = vals.slice().sort(function (x, y) { return x - y; });
+    var med = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+    if (med > 0 && med < 10) { out.minutes = true; out.msgs.push('Median max patience is ' + med + 's: values look like minutes.'); }
+    return out;
+  }
+  function patienceToMinutes(days) {
+    days.forEach(function (d) {
+      d.intervals.forEach(function (iv) {
+        if (iv.maxPatience != null) iv.maxPatience *= 60;
+        if (iv.avgPatience != null) iv.avgPatience *= 60;
+      });
+    });
+    return days;
+  }
+  function patienceNotice(dayInputs, onFix) {
+    var w = patienceWarnings(dayInputs, STATE.settings);
+    if (!w.msgs.length) return null;
+    return el('div', { class: 'notice notice-warn patience-warning' }, [
+      el('div', null, w.msgs.map(function (m) { return el('div', { text: m }); })),
+      w.minutes ? el('button', { class: 'btn btn-sm', type: 'button', onclick: onFix }, ['Treat as minutes']) : null
+    ]);
+  }
+  function fixLoadedPatience() {
+    patienceToMinutes(STATE.dayInputs);
+    patienceToMinutes(STATE.baseDayInputs);
+    recomputePlan(true, 'Patience values converted from minutes to seconds');
+    renderActiveView();
+  }
+
+  function buildHeatmapTable(vm, mode) {
+    var days = vm.days;
     if (!days || days.length === 0) return el('div', { class: 'muted', text: 'No data.' });
     var maxIv = days[0].intervals.length;
     var headers = [{ label: 'Date', cls: '' }];
@@ -7957,38 +8118,35 @@
       headers.push({ label: days[0].intervals[i].label, cls: 'center' });
       exportHeaders.push(days[0].intervals[i].label);
     }
-    var tm = targetModeOf(STATE.settings.targetMode);
+    var name = { SL: 'SL (Def ' + vm.settings.slDef + ')', ANSWER: 'Answer %', ASA: 'ASA' }[mode];
     var heatRow = function (d) {
-      var tr = el('tr', null, [el('td', { class: 'num nowrap', text: days[d].date })]);
-      var eRow = [days[d].date];
+      var day = days[d];
+      var tr = el('tr', null, [el('td', { class: 'num nowrap', text: day.date })]);
+      var eRow = [day.date];
       for (var k = 0; k < maxIv; k++) {
-        var iv = days[d].intervals[k];
+        var iv = day.intervals[k];
         if (!iv) { tr.appendChild(el('td', { class: 'heatmap-cell muted', text: '-' })); eRow.push(''); continue; }
-        var bg = '#151518', fg = '#A7A7B0', txt = '-';
-        if (mode === 'SL') {
-          var dy = days[d];
-          var v = tm === 'ANSWER' ? iv.metrics.answerPct : (tm === 'ASA' ? iv.metrics.asa : iv.metrics.sl);
+        var bg = '#151518', fg = '#A7A7B0', txt = '-', tip;
+        if (mode !== 'GAP') {
+          var v = mode === 'ANSWER' ? iv.ans : (mode === 'ASA' ? iv.asa : iv.sl);
           var level = null; // 0 met, 1 near, 2 miss
-          if (iv.calls === 0) { txt = '0c'; bg = '#151518'; eRow.push(''); }
-          else if (tm === 'ASA') {
-            if (v != null) { txt = Math.round(v) + ''; eRow.push(Number(v.toFixed(1))); level = v <= dy.targetASA + 1e-12 ? 0 : (v <= dy.targetASA * 1.5 ? 1 : 2); }
-            else { eRow.push(''); level = 2; }
+          if (!(iv.calls > 0)) { txt = '0c'; eRow.push(''); }
+          else if (v == null) { txt = iv.overloaded ? 'N/A' : '-'; eRow.push(iv.overloaded ? 'N/A (overloaded)' : ''); level = 2; }
+          else if (mode === 'ASA') {
+            txt = String(Math.round(v)); eRow.push(Number(v.toFixed(1)));
+            level = v <= day.d.targetASA + 1e-12 ? 0 : (v <= day.d.targetASA * 1.5 ? 1 : 2);
+          } else {
+            txt = String(Math.round(v * 100)); eRow.push(Number((v * 100).toFixed(1)));
+            var tv = mode === 'ANSWER' ? day.d.targetAnswer : day.d.targetSL;
+            level = v >= tv - 1e-12 ? 0 : (v >= tv - 0.12 ? 1 : 2);
           }
-          else if (v != null) {
-            txt = Math.round(v * 100) + '';
-            eRow.push(Number((v * 100).toFixed(1)));
-            var tv = tm === 'ANSWER' ? dy.targetAnswer : dy.targetSL;
-            var asaOk = tm !== 'SLA_ASA' || (iv.metrics.asa != null && iv.metrics.asa <= dy.targetASA + 1e-12);
-            level = (v >= tv - 1e-12 && asaOk) ? 0 : (v >= tv - 0.12 ? 1 : 2);
-          } else eRow.push('');
           if (level === 0) { bg = 'rgba(47,191,113,0.28)'; fg = '#C9F5DC'; }
           else if (level === 1) { bg = 'rgba(242,169,0,0.28)'; fg = '#FFE8B0'; }
           else if (level === 2) { bg = 'rgba(225,29,46,0.34)'; fg = '#FFD1D5'; }
-          var td = el('td', { class: 'heatmap-cell', style: 'background:' + bg + ';color:' + fg, text: txt });
-          attachTip(td, days[d].date + ' ' + iv.label + ' · Calls: ' + iv.calls + ' · ' + (tm === 'ANSWER' ? 'Answer %: ' + fmtPct(v) : (tm === 'ASA' ? 'ASA: ' + fmtSec(v) : 'SL (' + STATE.settings.slDef + '): ' + fmtPct(v))) + ' · Driver: ' + (iv.diagnosis ? iv.diagnosis.primary : 'Met'));
-          tr.appendChild(td);
+          tip = day.date + ' ' + iv.label + ' · Calls: ' + fmtNum(iv.calls, iv.calls % 1 ? 1 : 0) + ' · ' + name + ': ' +
+            (iv.overloaded && v == null ? 'N/A, overloaded' : (mode === 'ASA' ? fmtSec(v) : fmtPct(v))) + ' · Driver (Plan): ' + (iv.plan.diagnosis ? iv.plan.diagnosis.primary : (iv.plan.targetMet ? 'Met' : '—'));
         } else {
-          var gap = iv.gapEff;
+          var gap = iv.gap;
           if (gap != null) {
             txt = (gap > 0 ? '+' : '') + gap.toFixed(0);
             eRow.push(Number(gap.toFixed(2)));
@@ -7997,23 +8155,25 @@
             else if (gap <= 1.5) { bg = 'rgba(47,191,113,0.24)'; fg = '#C9F5DC'; }
             else { bg = 'rgba(125,162,214,0.20)'; fg = '#D4E4F7'; }
           } else eRow.push('');
-          var td2 = el('td', { class: 'heatmap-cell', style: 'background:' + bg + ';color:' + fg, text: txt });
-          attachTip(td2, days[d].date + ' ' + iv.label + ' · Eff In: ' + iv.effectiveInboundAgents.toFixed(1) + ' · Req: ' + (iv.reqEffInbound != null ? iv.reqEffInbound : 'N/A') + ' · Gap: ' + fmtSigned(gap, 1));
-          tr.appendChild(td2);
+          tip = day.date + ' ' + iv.label + ' · Eff In (' + (vm.src === 'SIM' ? 'Simulated' : 'Plan') + '): ' + iv.effIn.toFixed(1) + ' · Req (Plan): ' + (iv.req != null ? iv.req : 'N/A') + ' · Gap: ' + fmtSigned(gap, 1);
         }
+        var td = el('td', { class: 'heatmap-cell', style: 'background:' + bg + ';color:' + fg, text: txt });
+        attachTip(td, tip);
+        tr.appendChild(td);
       }
       return { tr: tr, exp: eRow };
     };
     var dayIdxs = days.map(function (_, i) { return i; });
+    var slug = { SL: 'sl', ANSWER: 'answer', ASA: 'asa', GAP: 'gap' }[mode];
     return buildPagedTable({
-      id: 'heatmap-' + mode,
+      id: mode === 'GAP' ? 'heatmap-GAP' : 'heatmap-SL',
       headers: headers,
       exportHeaders: exportHeaders,
       rows: dayIdxs,
       row: function (d) { return heatRow(d).tr; },
       exportRows: function () { return dayIdxs.map(function (d) { return heatRow(d).exp; }); },
-      exportName: mode === 'SL' ? 'queuelab-sl-heatmap' : 'queuelab-gap-heatmap',
-      sheetName: mode === 'SL' ? 'SL Heatmap' : 'Gap Heatmap',
+      exportName: 'queuelab-' + slug + '-heatmap-' + vm.src.toLowerCase(),
+      sheetName: (mode === 'GAP' ? 'Gap' : name.split(' (')[0].replace(' %', ' Pct')) + ' Heatmap',
       defaultSize: 10
     });
   }
@@ -8049,6 +8209,8 @@
 
     var pasteBox = el('textarea', { placeholder: 'Or paste CSV rows here (with header row)...', value: STATE.rawCSV.slice(0, 8000) });
 
+    var upWarn = patienceNotice(STATE.dayInputs, fixLoadedPatience);
+    if (upWarn) root.appendChild(upWarn);
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
@@ -8203,6 +8365,7 @@
   function handleCSVText(text) {
     if (!text || !text.trim()) { showNotice('No CSV content provided.', 'warn'); return; }
     STATE.rawCSV = text;
+    STATE.patienceMinutes = false;
     STATE.parsedCSV = DT.parseCSV(text);
     if (STATE.parsedCSV.error) { showNotice(STATE.parsedCSV.error, 'err'); return; }
     STATE.colMap = DT.autoMapColumns(STATE.parsedCSV.headers);
@@ -8246,12 +8409,17 @@
         : 'Selected model ' + curModel + ' requires no patience columns. Missing patience values will not be fabricated.');
     var modelNotice = el('div', { class: 'notice', text: patReqMsg });
 
+    var pre = DT.ingestMappedData(p, STATE.colMap, STATE.dateFmtChoice, STATE.settings.intervalSec, STATE.fillMissing, { model: STATE.settings.model, hcMode: STATE.settings.hcMode });
+    var preDays = STATE.patienceMinutes ? patienceToMinutes(pre.dayInputs) : pre.dayInputs;
+    var mapWarn = patienceNotice(preDays, function () { STATE.patienceMinutes = true; renderMapping(); });
+
     var mapGrid = el('div', { class: 'grid grid-3' });
     DT.SCHEMA.forEach(function (f) {
       var isReq = DT.isFieldRequiredForModel(f.key, curModel);
       var sel = el('select', {
         onchange: function (e) {
           STATE.colMap[f.key] = parseInt(e.target.value, 10);
+          if (f.key === 'maxPatience' || f.key === 'avgPatience') { STATE.patienceMinutes = false; renderMapping(); }
           if (f.key === 'date' && STATE.colMap.date >= 0) {
             STATE.dateInfo = DT.detectDateFormat(p.rows.map(function (r) { return r[STATE.colMap.date]; }));
             STATE.dateFmtChoice = STATE.dateInfo.ambiguous ? 'AMBIGUOUS' : STATE.dateInfo.detected;
@@ -8301,6 +8469,7 @@
               renderMapping();
               return;
             }
+            if (STATE.patienceMinutes) patienceToMinutes(rep.dayInputs);
             STATE.dayInputs = rep.dayInputs;
             STATE.baseDayInputs = cloneDays(rep.dayInputs);
             STATE.modelValidation = DT.validateDayInputsForModel(rep.dayInputs, STATE.settings.model);
@@ -8316,6 +8485,8 @@
       ]),
       modelNotice,
       dateBanner,
+      mapWarn,
+      STATE.patienceMinutes ? el('div', { class: 'notice notice-ok', text: 'Patience columns will be read as minutes (×60).' }) : null,
       mapGrid
     ]));
 
@@ -8883,13 +9054,18 @@
     }
 
     var ev = STATE.evalRes;
-    var days = ev.days;
-    var sim = STATE.simRes;
-    var s = STATE.settings;
+    var rc = resultsContext();
+    var src = rc.src, isSim = src === 'SIM';
+    var sim = rc.sim;
+    var vm = buildResultsModel(src, rc.ctx, sim);
+    var s = rc.ctx.settings;
+    var srcName = isSim ? 'Simulated' : 'Plan';
+    var days = vm.days.map(function (r) { return r.d; });
     var selIdx = Math.min(STATE.selectedDayIdx, days.length - 1);
     var selDay = days[selIdx];
+    var selRow = vm.days[selIdx];
 
-    if (STATE.resultsOutdated || (STATE.simOutdated && sim)) {
+    if (STATE.resultsOutdated || (STATE.simOutdated && STATE.simRes)) {
       root.appendChild(el('div', { class: 'outdated-banner' }, [
         el('div', null, [
           el('strong', { style: 'color:#F2A900;margin-right:8px;', text: 'OUT OF DATE' }),
@@ -8902,7 +9078,7 @@
       ]));
     }
 
-    var ambDays = days.filter(function (d) { return d.hcAmbiguous; });
+    var ambDays = ev.days.filter(function (d) { return d.hcAmbiguous; });
     var isHcBlocked = Boolean(ev.hcBlocked || (STATE.roster && STATE.roster.hcBlocked) || ambDays.length > 0);
     if (isHcBlocked) {
       root.appendChild(buildHcAmbiguityPanel(ambDays));
@@ -8911,282 +9087,240 @@
         el('span', { text: 'Active HC Interpretation: ' + (s.hcMode === 'INTERVAL' ? 'INTERVAL (interval-specific scheduled HC)' : 'DAILY_POOL (single consistent daily pool HC per day)') })
       ]));
     }
+    var pw = patienceNotice(STATE.dayInputs, fixLoadedPatience);
+    if (pw) root.appendChild(pw);
 
     var closedDays = days.filter(function (d) { return d.closed && d.closedCalls > 0; });
     if (closedDays.length > 0) {
       root.appendChild(el('div', { class: 'notice notice-warn', text: closedDays.length + ' closed business day(s) have no staff, and their ' + fmtNum(closedDays.reduce(function (n, d) { return n + d.closedCalls; }, 0), 0) + ' uploaded calls are excluded: ' + closedDays.map(function (d) { return d.date; }).join(', ') + '.' }));
     }
 
-    var useSim = !!sim && !STATE.simOutdated && !isHcBlocked;
-    var hasIntegrityError = Boolean(useSim && sim.integrityError);
+    // Source switch: every number below follows it
+    var segBtn = function (key, label, disabled, title) {
+      return el('button', { type: 'button', class: src === key ? 'active' : '', disabled: disabled, title: title || '', 'data-source': key,
+        onclick: function () { STATE.resultsSource = key; renderResults(); } }, [label]);
+    };
+    root.appendChild(el('div', { class: 'row source-switch' }, [
+      el('span', { class: 'muted', text: 'Source of every number on this tab:' }),
+      el('div', { class: 'seg' }, [
+        segBtn('SIM', 'Simulated', !STATE.simRes || isHcBlocked, !STATE.simRes ? 'Run a simulation first' : ''),
+        segBtn('PLAN', 'Plan', false)
+      ]),
+      el('span', { class: 'muted', text: 'Items tagged "Plan" exist only in the plan.' })
+    ]));
+
+    var body = el('div', { class: 'results-body' + (rc.stale ? ' results-stale' : '') });
+    root.appendChild(body);
+    if (isSim) {
+      body.appendChild(el('div', { class: 'notice run-settings', text: (rc.stale ? 'Showing the last run, made with' : 'Run settings') + ': model ' + modelLabel(s.model) + ' · SL Def ' + s.slDef + ' · T=' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's · target ' + targetName(s.targetMode) + ' (' + targetSummary(s) + ') · ' + sim.replications + ' reps.' }));
+    }
+
+    var hasIntegrityError = Boolean(isSim && sim.integrityError);
     if (hasIntegrityError) {
       var d0 = sim.integrityDiagnostics && sim.integrityDiagnostics[0];
       var dMsg = d0 ? (' [' + (d0.date || '') + ' ' + (d0.intervalLabel || d0.scope || '') + (d0.agentId ? ' Agent ' + d0.agentId : '') + ': ' + d0.reason + ']') : '';
-      root.appendChild(el('div', { class: 'notice notice-err', text: 'INTEGRITY ERROR: Simulation realized occupancy violated valid bounds (>100% or zero denominator). Results cannot pass and simulation exports are blocked.' + dMsg }));
+      body.appendChild(el('div', { class: 'notice notice-err', text: 'INTEGRITY ERROR: Simulation realized occupancy violated valid bounds (>100% or zero denominator). Results cannot pass and simulation exports are blocked.' + dMsg }));
     }
 
-    // Aggregate weekly analytical KPIs
-    var wOff = 0, wAns = 0, wAbn = 0, wInH = 0, wOutH = 0, wEff = 0, wAnsT = 0, wSh = 0, wAf = 0, wWait = 0, wReqPk = 0, wSchedPk = 0, wReqDaily = 0, wSchedDaily = 0;
-    for (var i = 0; i < days.length; i++) {
-      var d = days[i];
-      wOff += d.offered; wAns += d.answered; wAbn += d.abandoned;
-      wInH += d.workloadHours * 3600; wOutH += d.outboundHours * 3600;
-      if (d.totalOccupancy && d.totalOccupancy > 0) wEff += (d.workloadHours + d.outboundHours) * 3600 / d.totalOccupancy;
-      if (d.asa != null) wWait += d.asa * d.answered;
-      if (d.reqPeak > wReqPk) wReqPk = d.reqPeak;
-      if (d.schedPeak > wSchedPk) wSchedPk = d.schedPeak;
-      wReqDaily += d.dailyReqHC; wSchedDaily += d.dailySchedHC;
-      for (var j = 0; j < d.intervals.length; j++) {
-        var iv = d.intervals[j];
-        wAnsT += iv.calls * (iv.metrics.pAnsInT || 0);
-        wSh += iv.calls * (iv.metrics.pShortAbn || 0);
-        wAf += iv.calls * (iv.metrics.pAbnAfterT || 0);
-      }
-    }
-    var wSL = K.computeServiceLevel(s.slDef, wOff, wAns, wAnsT, wSh, wAf);
-    var wASA = wAns > 0 ? wWait / wAns : null;
-    var wInOcc = wEff > 0 ? wInH / wEff : null;
-    var wTotOcc = wEff > 0 ? (wInH + wOutH) / wEff : null;
-    var ach = K.computeAchievement(days, s, useSim ? sim.overall.hitRate : null);
-
-    var dispOff = useSim ? sim.overall.offered.mean : wOff;
-    var dispAns = useSim ? sim.overall.answered.mean : wAns;
-    var dispBlk = (useSim && sim.overall.blocked) ? sim.overall.blocked.mean : 0;
-    var dispAbn = useSim ? sim.overall.abandoned.mean : wAbn;
-    var dispSL = useSim ? sim.overall.sl.mean : wSL.sl;
-    var dispASA = useSim ? sim.overall.asa.mean : wASA;
-    var dispAnsPct = useSim ? sim.overall.answerPct.mean : wSL.answerPct;
-    var dispAbnPct = useSim ? sim.overall.abandonPct.mean : (wOff > 0 ? wAbn / wOff : null);
-    var dispOcc = useSim ? ((sim.overall.rawTotalOccupancy && sim.overall.rawTotalOccupancy.mean != null) ? sim.overall.rawTotalOccupancy.mean : sim.overall.totalOccupancy.mean) : wTotOcc;
-    var srcTag = isHcBlocked ? 'BLOCKED' : (useSim ? ('DES ' + sim.replications + ' reps') : modelLabel(s.model));
+    var w = vm.week, pt = vm.planTotals, ach = vm.ach;
+    var srcTag = isHcBlocked ? 'BLOCKED' : (srcName + ' · ' + (isSim ? 'DES ' + sim.replications + ' reps' : modelLabel(s.model)));
+    var na = 'N/A, overloaded';
+    var blockedOr = function (v) { return isHcBlocked ? 'BLOCKED' : v; };
     var hcModeLabel = s.hcMode === 'INTERVAL' ? 'Interval HC' : 'Daily pool HC';
-    var showBlockedKpi = s.model === 'ERLANG_B' || dispBlk > 0;
+    var showBlockedKpi = s.model === 'ERLANG_B' || w.blocked > 0;
+    var tSec = s.targetSLSec != null ? s.targetSLSec : 20;
+    var flag = function (uses, ok) { return !uses ? null : (isHcBlocked || !ok) ? 'MISS' : 'MET'; };
+    var gapHC = pt.schedDaily - pt.reqDaily;
 
-    // 12 Main KPIs
-    var kpiRow = el('div', { class: 'kpi-grid' }, [
-      makeKpi('Offered', fmtNum(dispOff, 0), srcTag + (useSim ? (' · CSV ' + fmtNum(wOff, 0)) : '') + ' · OB excl.', null, 'Inbound offered calls only. In Poisson mode, DES offered varies randomly around CSV volume; switch Arrival generation to Exact CSV volume in Settings to match sheet counts.'),
-      makeKpi('Answered', fmtNum(dispAns, 0), srcTag, null, 'Inbound answered calls (always ≤ simulated offered within the same simulation run).'),
+    body.appendChild(el('div', { class: 'kpi-grid' }, [
+      makeKpi('Offered', fmtNum(w.offered, 0), srcTag + (isSim ? (' · CSV ' + fmtNum(pt.csvOffered, 0)) : '') + ' · OB excl.', null, 'Inbound offered calls only. In Poisson mode, DES offered varies randomly around CSV volume; switch Arrival generation to Exact CSV volume in Settings to match sheet counts.'),
+      makeKpi('Answered', w.answered == null ? na : fmtNum(w.answered, 0), srcTag, null, 'Inbound answered calls.'),
       showBlockedKpi
-        ? makeKpi('Blocked', fmtNum(dispBlk, 0), srcTag + ' · Abn ' + fmtNum(dispAbn, 0), null, 'Erlang B calls rejected immediately with zero wait and no queue entry.')
-        : makeKpi('Abandoned', fmtNum(dispAbn, 0), srcTag, null, 'Inbound callers reaching max patience limit.'),
-      makeKpi('SL (Def ' + s.slDef + ')', isHcBlocked ? 'BLOCKED' : fmtPct(dispSL), usesSL(s.targetMode) ? ('Target ≥ ' + fmtPct(s.targetSL, 0) + ' in ' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's') : ('Answered within ' + (s.targetSLSec != null ? s.targetSLSec : 20) + 's'), !usesSL(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispSL != null && dispSL >= s.targetSL ? 'MET' : 'MISS'), 'Definition ' + s.slDef + ' denominator: ' + (s.slDef === 'A' ? 'Offered − Short Abandons' : s.slDef === 'B' ? 'Answered' : s.slDef === 'D' ? 'Total Offered (incl. Short Abandons)' : 'Answered + Abandoned > T')),
-      makeKpi('ASA', isHcBlocked ? 'BLOCKED' : fmtSec(dispASA), usesASA(s.targetMode) ? 'Target ≤ ' + s.targetASA + 's' : 'Answered calls only', !usesASA(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispASA != null && dispASA <= s.targetASA ? 'MET' : 'MISS'), 'Average speed of answer for answered calls only.'),
-      makeKpi('Answer %', isHcBlocked ? 'BLOCKED' : fmtPct(dispAnsPct), usesAnswer(s.targetMode) ? 'Target ≥ ' + fmtPct(s.targetAnswer, 0) + ' · Ans / (Off − ShortAbn)' : 'Ans / (Off − ShortAbn)', !usesAnswer(s.targetMode) ? null : isHcBlocked ? 'MISS' : (dispAnsPct != null && dispAnsPct >= s.targetAnswer ? 'MET' : 'MISS'), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
-      makeKpi('Abandon %', isHcBlocked ? 'BLOCKED' : fmtPct(dispAbnPct), 'Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
-      makeKpi('Total Occupancy', isHcBlocked ? 'BLOCKED' : fmtPct(dispOcc), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : ('In: ' + fmtPct(useSim ? sim.overall.inboundOccupancy.mean : wInOcc) + ' · Cap ' + fmtPct(s.occCap, 0)), (isHcBlocked || hasIntegrityError) ? 'MISS' : (dispOcc != null && dispOcc <= s.occCap ? 'MET' : 'WARN'), 'Raw realized occupancy in DES without silent 100% clamping. Values >100% trigger INTEGRITY_ERROR.'),
-      makeKpi('Required HC', STATE.roster ? String(STATE.roster.reqWeeklyHC) : String(Math.ceil(wReqPk)), 'Weekly roster req · Peak eff ' + wReqPk),
-      makeKpi('Scheduled HC', isHcBlocked ? 'BLOCKED' : (STATE.roster ? String(STATE.roster.rosterHC) : String(Math.ceil(wSchedPk))), hcModeLabel + ' · Peak sched ' + wSchedPk),
-      makeKpi('Staffing Gap', isHcBlocked ? 'BLOCKED' : (fmtSigned(wSchedDaily - wReqDaily, 0) + ' ag-d'), 'Scheduled − Required HC-days', isHcBlocked ? 'MISS' : ((wSchedDaily - wReqDaily) >= 0 ? 'MET' : 'MISS')),
-      makeKpi('Call-Weighted Ach', isHcBlocked ? 'BLOCKED' : fmtPct(ach.callWeightedAchievement.pct), fmtNum(ach.callWeightedAchievement.missedCalls, 0) + ' calls in missed iv', isHcBlocked ? 'MISS' : (ach.callWeightedAchievement.pct != null && ach.callWeightedAchievement.pct >= 0.8 ? 'MET' : 'WARN'), 'Percent of offered calls in 30-min intervals meeting target. Excludes 0-volume intervals.')
-    ]);
-    root.appendChild(kpiRow);
-
-    // 4 Separate Achievement Dimensions (never conflated!)
-    root.appendChild(el('div', { class: 'ach-grid' }, [
-      el('div', { class: 'ach-cell' }, [
-        el('div', { class: 'kpi-label' }, ['A. Daily Target Achievement', el('span', { class: isHcBlocked ? 'st-miss' : (ach.dailyTargetAchievement.pct >= 0.8 ? 'st-met' : 'st-miss'), text: isHcBlocked ? 'BLOCKED' : (ach.dailyTargetAchievement.met + '/' + ach.dailyTargetAchievement.total + ' days') })]),
-        el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : fmtPct(ach.dailyTargetAchievement.pct) }),
-        el('div', { class: 'kpi-sub', text: 'Analytical plan: did the daily total meet ' + targetName(s.targetMode) + '?' })
-      ]),
-      el('div', { class: 'ach-cell' }, [
-        el('div', { class: 'kpi-label' }, ['B. Interval Achievement', el('span', { class: 'muted num', text: isHcBlocked ? 'BLOCKED' : (ach.intervalAchievement.missed + ' missed') })]),
-        el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : fmtPct(ach.intervalAchievement.pct) }),
-        el('div', { class: 'kpi-sub', text: ach.intervalAchievement.met + ' / ' + ach.intervalAchievement.total + ' active 30-min intervals met' })
-      ]),
-      el('div', { class: 'ach-cell' }, [
-        el('div', { class: 'kpi-label' }, ['C. Call-Weighted Achievement', el('span', { class: 'muted num', text: fmtNum(ach.callWeightedAchievement.totalCalls, 0) + ' calls' })]),
-        el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : fmtPct(ach.callWeightedAchievement.pct) }),
-        el('div', { class: 'kpi-sub', text: 'Share of offered calls in met intervals (0-vol excl.)' })
-      ]),
-      el('div', { class: 'ach-cell' }, [
-        el('div', { class: 'kpi-label' }, ['D. Simulation Reliability', el('span', { class: hasIntegrityError ? 'st-miss' : 'muted num', text: hasIntegrityError ? 'INTEGRITY ERR' : (sim ? sim.replications + ' reps' : 'Not run') })]),
-        el('div', { class: 'kpi-val', text: isHcBlocked ? 'BLOCKED' : (hasIntegrityError ? 'ERROR' : (sim ? fmtPct(sim.overall.hitRate) : '—')) }),
-        el('div', { class: 'kpi-sub', text: sim ? ('95% CI: ' + fmtPct(sim.overall.sl.ci95Low) + ' – ' + fmtPct(sim.overall.sl.ci95High) + (sim.lowConfidence ? ' (wide)' : '')) : 'Run simulation to measure random variation.' })
-      ])
+        ? makeKpi('Blocked', fmtNum(w.blocked, 0), srcTag + ' · Abn ' + fmtNum(w.abandoned, 0), null, 'Erlang B calls rejected immediately with zero wait and no queue entry.')
+        : makeKpi('Abandoned', fmtNum(w.abandoned, 0), srcTag, null, 'Inbound callers reaching max patience limit.'),
+      makeKpi('SL (Def ' + s.slDef + ')', blockedOr(fmtPct(w.sl)), srcName + ' · ' + (usesSL(s.targetMode) ? ('Target ≥ ' + fmtPct(s.targetSL, 0) + ' in ' + tSec + 's') : ('Answered within ' + tSec + 's')), flag(usesSL(s.targetMode), w.sl != null && w.sl >= s.targetSL), 'Definition ' + s.slDef + ' denominator: ' + (s.slDef === 'A' ? 'Offered − Short Abandons' : s.slDef === 'B' ? 'Answered' : s.slDef === 'D' ? 'Total Offered (incl. Short Abandons)' : 'Answered + Abandoned > T')),
+      makeKpi('ASA', blockedOr(w.overloaded ? na : fmtSec(w.asa)), srcName + ' · ' + (usesASA(s.targetMode) ? 'Target ≤ ' + s.targetASA + 's' : 'Answered calls only'), flag(usesASA(s.targetMode), w.asa != null && w.asa <= s.targetASA), 'Average speed of answer for answered calls only.'),
+      makeKpi('Answer %', blockedOr(w.overloaded ? na : fmtPct(w.ans)), srcName + ' · ' + (usesAnswer(s.targetMode) ? 'Target ≥ ' + fmtPct(s.targetAnswer, 0) + ' · ' : '') + 'Ans / (Off − ShortAbn)', flag(usesAnswer(s.targetMode), w.ans != null && w.ans >= s.targetAnswer), 'Distinct from Service Level. Excludes short abandons ≤ ' + s.shortAbandonSec + 's.'),
+      makeKpi('Abandon %', blockedOr(fmtPct(w.abnPct)), srcName + ' · Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
+      makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + ' · Cap ' + fmtPct(s.occCap, 0)), (isHcBlocked || hasIntegrityError) ? 'MISS' : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN'), 'Realized occupancy without silent 100% clamping.'),
+      makeKpi('Required HC', rc.ctx.reqHC != null ? String(rc.ctx.reqHC) : String(Math.ceil(pt.reqPeak)), 'Plan · weekly headcount · peak eff ' + pt.reqPeak),
+      makeKpi('Scheduled HC', blockedOr(rc.ctx.rosterHC != null ? String(rc.ctx.rosterHC) : String(Math.ceil(pt.schedPeak))), 'Plan · ' + hcModeLabel + ' · peak sched ' + pt.schedPeak),
+      makeKpi('Staffing Gap', blockedOr(fmtSigned(gapHC, 0) + ' ag-d'), 'Plan · Scheduled − Required, agent-days per period', isHcBlocked || gapHC < 0 ? 'MISS' : 'MET'),
+      makeKpi('Call-Weighted Ach', blockedOr(fmtPct(ach.callWeighted.pct)), srcName + ' · ' + fmtNum(ach.callWeighted.missedCalls, 0) + ' calls in missed iv', isHcBlocked ? 'MISS' : (ach.callWeighted.pct != null && ach.callWeighted.pct >= 0.8 ? 'MET' : 'WARN'), 'Percent of offered calls in 30-min intervals meeting target. Excludes 0-volume intervals.')
     ]));
 
-    if (sim && !isHcBlocked) {
+    var poolNote = isSim ? 'Simulated interval values are pooled over replications.' : 'Plan interval values.';
+    var achCell = function (title, tag, tagCls, val, sub) {
+      return el('div', { class: 'ach-cell' }, [
+        el('div', { class: 'kpi-label' }, [title, el('span', { class: tagCls, text: tag })]),
+        el('div', { class: 'kpi-val', text: val }),
+        el('div', { class: 'kpi-sub', text: sub })
+      ]);
+    };
+    body.appendChild(el('div', { class: 'ach-grid' }, [
+      achCell('A. Daily Target Achievement', blockedOr(ach.daily.met + '/' + ach.daily.total + ' days'), isHcBlocked || !(ach.daily.pct >= 0.8) ? 'st-miss' : 'st-met', blockedOr(fmtPct(ach.daily.pct)), srcName + ': did the daily total meet ' + targetName(s.targetMode) + '?'),
+      achCell('B. Interval Achievement', blockedOr(ach.interval.missed + ' missed'), 'muted num', blockedOr(fmtPct(ach.interval.pct)), srcName + ': ' + ach.interval.met + ' / ' + ach.interval.total + ' active 30-min intervals met'),
+      achCell('C. Call-Weighted Achievement', blockedOr(fmtNum(ach.callWeighted.totalCalls, 0) + ' calls'), 'muted num', blockedOr(fmtPct(ach.callWeighted.pct)), srcName + ': share of offered calls in met intervals (0-vol excl.)'),
+      achCell('D. Simulation Reliability', hasIntegrityError ? 'INTEGRITY ERR' : (isSim ? sim.replications + ' reps' : 'Simulated only'), hasIntegrityError ? 'st-miss' : 'muted num',
+        blockedOr(hasIntegrityError ? 'ERROR' : (isSim ? fmtPct(sim.overall.hitRate) : '—')),
+        isSim ? ('Simulated · 95% CI of SL: ' + fmtPct(sim.overall.sl.ci95Low) + ' – ' + fmtPct(sim.overall.sl.ci95High) + (sim.lowConfidence ? ' (wide)' : '')) : 'Switch to Simulated to see random variation.')
+    ]));
+
+    if (isSim) {
       var arrTag = sim.arrivalMode === 'exact' ? 'exact CSV volume' : 'Poisson random arrivals';
-      root.appendChild(el('div', { class: 'notice ' + (sim.integrityError ? 'notice-err' : (sim.lowConfidence ? 'notice-warn' : '')) }, [
+      body.appendChild(el('div', { class: 'notice ' + (sim.integrityError ? 'notice-err' : (sim.lowConfidence ? 'notice-warn' : '')) }, [
         el('span', { text: 'Simulation summary (seed ' + sim.seed + ', ' + arrTag + ', ' + sim.distribution + ', status ' + (sim.integrityStatus || 'OK') + '): SL P10 ' + fmtPct(sim.overall.sl.p10) + ' · P50 ' + fmtPct(sim.overall.sl.p50) + ' · P90 ' + fmtPct(sim.overall.sl.p90) + ' · ' + sim.confidenceNote + ' ' + sim.disclaimer })
       ]));
     }
 
-    // Export toolbar & Day selector
     var daySel = el('select', { style: 'width:150px', onchange: function (e) { STATE.selectedDayIdx = parseInt(e.target.value, 10); renderResults(); } },
       days.map(function (d, idx) { return el('option', { value: String(idx), text: d.date, selected: idx === selIdx }); }));
-    root.appendChild(el('div', { class: 'row-between' }, [
+    var simRun = STATE.simRes;
+    var blockTitle = isHcBlocked ? 'Blocked while DAILY_POOL HC is ambiguous' : '';
+    body.appendChild(el('div', { class: 'row-between' }, [
       el('div', { class: 'row' }, [
         el('span', { class: 'muted', text: 'Focus day for interval charts:' }),
         daySel
       ]),
       el('div', { class: 'row' }, [
-        el('button', { class: 'btn btn-sm', disabled: isHcBlocked, title: isHcBlocked ? 'Blocked while DAILY_POOL HC is ambiguous' : '', onclick: function () { exportResultsCSV(days); } }, ['Export Results CSV']),
-        el('button', { class: 'btn btn-sm', disabled: isHcBlocked, title: isHcBlocked ? 'Blocked while DAILY_POOL HC is ambiguous' : '', onclick: function () { exportStaffingCSV(days); } }, ['Export Staffing CSV']),
-        el('button', { class: 'btn btn-sm', disabled: !sim || isHcBlocked || (sim && sim.integrityError), title: (sim && sim.integrityError) ? 'Blocked due to simulation occupancy integrity error' : (isHcBlocked ? 'Blocked while DAILY_POOL HC is ambiguous' : ''), onclick: function () { exportSimCSV(sim); } }, ['Export Sim CSV'])
+        el('button', { class: 'btn btn-sm', disabled: isHcBlocked || hasIntegrityError, title: blockTitle, onclick: function () { exportResultsCSV(); } }, ['Export Results CSV']),
+        el('button', { class: 'btn btn-sm', disabled: isHcBlocked, title: blockTitle || 'Current plan', onclick: function () { exportStaffingCSV(STATE.evalRes.days); } }, ['Export Staffing CSV (Plan)']),
+        el('button', { class: 'btn btn-sm', disabled: !simRun || isHcBlocked || (simRun && simRun.integrityError), title: (simRun && simRun.integrityError) ? 'Blocked due to simulation occupancy integrity error' : blockTitle, onclick: function () { exportSimCSV(simRun); } }, ['Export Sim CSV'])
       ])
     ]));
 
-    // Primary Chart: Required vs Scheduled Staffing
-    root.appendChild(el('div', { class: 'panel' }, [
+    var chartDay = { date: selDay.date, intervals: selRow.intervals.map(function (v) {
+      return Object.assign({}, v.plan, { effectiveInboundAgents: v.effIn, capacity: { inboundOccupancy: v.inOcc, totalOccupancy: v.occ } });
+    }) };
+    var legend = function (cls, color, label) { return el('span', { class: 'leg-item' }, [el('span', { class: cls, style: 'background:' + color }), label]); };
+    body.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: 'Required vs Scheduled Staffing (' + selDay.date + ')' }),
+        el('h2', { class: 'panel-title', text: 'Required vs Scheduled Staffing (' + selDay.date + ') · ' + (isSim ? 'Plan + Simulated' : 'Plan') }),
         el('div', { class: 'chart-legend' }, [
-          el('span', { class: 'leg-item' }, [el('span', { class: 'leg-box', style: 'background:#2A2A32;border:1px solid #454552' }), 'Scheduled HC']),
-          el('span', { class: 'leg-item' }, [el('span', { class: 'leg-swatch', style: 'background:#E11D2E' }), 'Required Eff Inbound']),
-          el('span', { class: 'leg-item' }, [el('span', { class: 'leg-swatch', style: 'background:#2FBF71' }), 'Actual Eff Inbound'])
+          legend('leg-box', '#2A2A32;border:1px solid #454552', 'Scheduled HC (Plan)'),
+          legend('leg-swatch', '#E11D2E', 'Required Eff Inbound (Plan)'),
+          legend('leg-swatch', '#2FBF71', 'Effective Inbound (' + srcName + ')')
         ])
       ]),
-      el('div', { class: 'chart-box' }, [chartStaffingSVG(selDay)])
+      el('div', { class: 'chart-box' }, [chartStaffingSVG(chartDay)])
     ]));
 
-    // Secondary charts grid: Occupancy Trend + Theoretical vs Simulated SL
-    var labels = days.map(function (d) { return d.date; });
-    var cmpMode = targetModeOf(s.targetMode);
+    // Plan vs Simulated: the one chart that shows both, always from the same plan
+    var cmpMode = vm.mode;
     var cmpKey = cmpMode === 'ANSWER' ? 'answerPct' : (cmpMode === 'ASA' ? 'asa' : 'sl');
     var cmpName = cmpMode === 'ANSWER' ? 'Answer %' : (cmpMode === 'ASA' ? 'ASA (s)' : 'SL');
     var cmpTarget = cmpMode === 'ANSWER' ? s.targetAnswer : (cmpMode === 'ASA' ? s.targetASA : s.targetSL);
     var thSLs = days.map(function (d) { return d[cmpKey]; });
     var simSLs = sim ? sim.daySummaries.map(function (d) { return d[cmpKey].mean; }) : [];
-    var seriesComp = [{ name: 'Theoretical ' + cmpName, values: thSLs, color: '#7DA2D6' }];
+    var seriesComp = [{ name: 'Plan ' + cmpName, values: thSLs, color: '#7DA2D6' }];
     if (sim) seriesComp.push({ name: 'Simulated ' + cmpName, values: simSLs, color: '#2FBF71' });
     var cmpMax = cmpMode === 'ASA' ? Math.ceil(thSLs.concat(simSLs).reduce(function (m, v) { return (typeof v === 'number' && isFinite(v) && v > m) ? v : m; }, cmpTarget) * 1.15) : 1.0;
+    var seriesLegend = function (list) { return el('div', { class: 'chart-legend' }, list.map(function (sr) { return legend('leg-box', sr.color, sr.name); })); };
 
-    root.appendChild(el('div', { class: 'grid grid-2' }, [
+    body.appendChild(el('div', { class: 'grid grid-2' }, [
       el('div', { class: 'panel' }, [
         el('div', { class: 'panel-head' }, [
-          el('h2', { class: 'panel-title', text: 'Occupancy Trend (' + selDay.date + ')' }),
-          el('div', { class: 'chart-legend' }, [
-            el('span', { class: 'leg-item' }, [el('span', { class: 'leg-swatch', style: 'background:#E11D2E' }), 'Total Occ']),
-            el('span', { class: 'leg-item' }, [el('span', { class: 'leg-swatch', style: 'background:#7DA2D6' }), 'Inbound Occ']),
-            el('span', { class: 'leg-item' }, [el('span', { class: 'leg-swatch', style: 'background:#F2A900' }), 'Cap'])
-          ])
+          el('h2', { class: 'panel-title', text: 'Occupancy Trend (' + selDay.date + ') · ' + srcName }),
+          el('div', { class: 'chart-legend' }, [legend('leg-swatch', '#E11D2E', 'Total Occ'), legend('leg-swatch', '#7DA2D6', 'Inbound Occ'), legend('leg-swatch', '#F2A900', 'Cap')])
         ]),
-        el('div', { class: 'chart-box' }, [chartOccupancySVG(selDay)])
+        el('div', { class: 'chart-box' }, [chartOccupancySVG(chartDay, s)])
       ]),
       el('div', { class: 'panel' }, [
         el('div', { class: 'panel-head' }, [
-          el('h2', { class: 'panel-title', text: 'Theoretical vs Simulated ' + cmpName }),
-          el('div', { class: 'chart-legend' }, seriesComp.map(function (sr) {
-            return el('span', { class: 'leg-item' }, [el('span', { class: 'leg-box', style: 'background:' + sr.color }), sr.name]);
-          }))
+          el('h2', { class: 'panel-title', text: 'Plan vs Simulated ' + cmpName }),
+          seriesLegend(seriesComp)
         ]),
-        el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(labels, seriesComp, cmpMax, cmpMode !== 'ASA', cmpTarget)])
+        el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(days.map(function (d) { return d.date; }), seriesComp, cmpMax, cmpMode !== 'ASA', cmpTarget)])
       ])
     ]));
 
-    // Daily Achievement Trend chart
     var achSeries = [
-      { name: 'Daily (0/100)', values: days.map(function (d) { return d.targetMet ? 1 : 0; }), color: '#E11D2E' },
-      { name: 'Interval %', values: days.map(function (d) { return d.intervalAchPct; }), color: '#7DA2D6' },
-      { name: 'Call-Weighted %', values: days.map(function (d) { return d.callWeightedAchPct; }), color: '#2FBF71' }
+      { name: 'Daily (0/100)', values: vm.days.map(function (r) { return r.met ? 1 : 0; }), color: '#E11D2E' },
+      { name: 'Interval %', values: vm.days.map(function (r) { return r.ivAch; }), color: '#7DA2D6' },
+      { name: 'Call-Weighted %', values: vm.days.map(function (r) { return r.cwPct; }), color: '#2FBF71' }
     ];
-    if (sim) achSeries.push({ name: 'Sim Reliability %', values: sim.daySummaries.map(function (d) { return d.hitRate; }), color: '#F2A900' });
-
-    root.appendChild(el('div', { class: 'panel' }, [
+    if (isSim) achSeries.push({ name: 'Sim Reliability %', values: vm.days.map(function (r) { return r.reliab; }), color: '#F2A900' });
+    body.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: 'Daily Achievement Trend (4 Separate Measures)' }),
-        el('div', { class: 'chart-legend' }, achSeries.map(function (sr) {
-          return el('span', { class: 'leg-item' }, [el('span', { class: 'leg-box', style: 'background:' + sr.color }), sr.name]);
-        }))
+        el('h2', { class: 'panel-title', text: 'Daily Achievement Trend · ' + srcName }),
+        seriesLegend(achSeries)
       ]),
-      el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(labels, achSeries, 1.0, true, 0.8)])
+      el('div', { class: 'chart-box' }, [chartMultiDayBarSVG(days.map(function (d) { return d.date; }), achSeries, 1.0, true, 0.8)])
     ]));
 
     // Daily Results Table
     var dExportRows = [];
-    var dRows = days.map(function (d, idx) {
-      var sm = sim && sim.daySummaries[idx] ? sim.daySummaries[idx] : null;
-      var slShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.sl.mean : d.sl;
-      var asaShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.asa.mean : d.asa;
-      var ansShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.answerPct.mean : d.answerPct;
-      var occShow = (sm && !STATE.simOutdated && !d.hcBlocked) ? sm.totalOccupancy.mean : d.totalOccupancy;
-      // Status follows the figures shown in the row: simulated means when available, otherwise the analytical plan
-      var showSim = Boolean(sm && !STATE.simOutdated && !d.hcBlocked);
-      var rowMet = d.closed ? true : (showSim ? (!sm.integrityError && K.meetsTarget({ sl: slShow, asa: asaShow, answerPct: ansShow }, { targetMode: s.targetMode, targetSL: d.targetSL, targetASA: d.targetASA, targetAnswer: d.targetAnswer })) : d.targetMet);
-      var rowStatus = d.closed ? 'CLOSED' : (rowMet ? 'MET' : 'MISS');
-      var firstMiss = d.intervals.find(function (x) { return !x.targetMet && x.diagnosis; });
-      var driverTxt = d.hcBlocked ? 'HC ambiguous (DAILY_POOL)' : (d.closed ? 'Closed day' : (rowMet ? '—' : (firstMiss ? firstMiss.diagnosis.primary : 'Insufficient staffing')));
+    var dRows = vm.days.map(function (r, idx) {
+      var d = r.d;
+      var sm = isSim ? sim.daySummaries[idx] : null;
+      var rowStatus = d.closed ? 'CLOSED' : (r.met ? 'MET' : 'MISS');
+      var driverTxt = driverText(r);
       var obHasData = (d.outboundVolume || 0) > 0 && (d.outboundHours || 0) > 0;
       var obAhtVal = obHasData ? (d.outboundAHT != null ? d.outboundAHT : (d.outboundHours * 3600 / d.outboundVolume)) : 0;
-      var obHandledShow = (sm && !STATE.simOutdated && obHasData) ? sm.outboundCalls : null;
-      var obSimOffShow = (sm && !STATE.simOutdated && obHasData && sm.outboundOffered != null) ? sm.outboundOffered : null;
-      var ibSimOffShow = (sm && !STATE.simOutdated && !d.hcBlocked && sm.offered != null) ? sm.offered : null;
-      var ibSimAnsShow = (sm && !STATE.simOutdated && !d.hcBlocked && sm.answered != null) ? sm.answered : null;
-      var obUnfin = (sm && !STATE.simOutdated && sm.outboundUnfinished != null) ? sm.outboundUnfinished : 0;
-      var obDefHrs = d.unallocatedOutboundHours || 0;
-      var obCarryTxt = obHandledShow == null ? '' : ((sm.outboundCarriedIn > 0.05 ? ' · ' + sm.outboundCarriedIn.toFixed(1) + ' carried in from the previous day' : '') + (sm.outboundCarriedOut > 0.05 ? ' · ' + sm.outboundCarriedOut.toFixed(1) + ' carried over to the next day' : ''));
-      var obHandledTitle = obHandledShow != null
-        ? ('Simulated mean OB handled (vs ' + (obSimOffShow != null ? obSimOffShow.toFixed(1) : '—') + ' simulated OB offered)' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : '') + obCarryTxt)
-        : (obHasData
-          ? ('Run simulation to view simulated OB handled count.' + (obDefHrs > 0.01 ? ' Analytical IB-first priority deferred ' + obDefHrs.toFixed(1) + 'h OB.' : ''))
-          : 'No outbound volume with AHT uploaded for this day.');
+      var obOffShow = !obHasData ? null : (sm ? sm.outboundOffered : d.outboundVolume);
+      var obDoneShow = sm && obHasData ? sm.outboundCalls : null;
+      var obCarryTxt = obDoneShow == null ? '' : ((sm.outboundCarriedIn > 0.05 ? ' · ' + sm.outboundCarriedIn.toFixed(1) + ' carried in from the previous day' : '') + (sm.outboundCarriedOut > 0.05 ? ' · ' + sm.outboundCarriedOut.toFixed(1) + ' carried over to the next day' : ''));
+      var obTitle = obDoneShow != null
+        ? ('Simulated mean OB handled (vs ' + (obOffShow != null ? obOffShow.toFixed(1) : '—') + ' simulated OB offered)' + (sm.outboundUnfinished > 0.05 ? ' · ' + sm.outboundUnfinished.toFixed(1) + ' unfinished at end of drain' : '') + obCarryTxt)
+        : (obHasData ? ('OB handled count is simulated only.' + (d.unallocatedOutboundHours > 0.01 ? ' Analytical IB-first priority deferred ' + d.unallocatedOutboundHours.toFixed(1) + 'h OB.' : '')) : 'No outbound volume with AHT uploaded for this day.');
       var dailyGap = d.hcBlocked ? null : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
       var gapCls = d.hcBlocked ? 'muted' : (dailyGap > 0 ? 'txt-met' : (dailyGap < 0 ? 'txt-miss' : 'muted'));
+      var ansTxt = r.answered == null ? 'N/A' : fmtNum(r.answered, 0);
+      var asaTxt = d.overloaded && !isSim ? 'N/A' : fmtSec(r.asa);
+      var ansPctTxt = d.overloaded && !isSim ? 'N/A, overloaded' : fmtPct(r.ans);
+      var achTxt = rowStatus + (d.closed ? '' : ' · ' + fmtPct(r.cwPct, 0));
+      var n1 = function (v, k) { return v != null ? Number(v.toFixed(k == null ? 1 : k)) : ''; };
+      var p100 = function (v) { return v != null ? Number((v * 100).toFixed(2)) : ''; };
       dExportRows.push([
-        d.date, d.offered,
-        ibSimOffShow != null ? Number(ibSimOffShow.toFixed(1)) : '',
-        ibSimAnsShow != null ? Number(ibSimAnsShow.toFixed(1)) : '',
-        Number(d.aht.toFixed(1)), Number(d.workloadHours.toFixed(2)),
-        d.dailyReqHC, d.dailySchedHC, dailyGap != null ? dailyGap : '', Number(d.availPeak.toFixed(2)),
-        slShow != null ? Number((slShow * 100).toFixed(2)) : '',
-        asaShow != null ? Number(asaShow.toFixed(2)) : '',
-        ansShow != null ? Number((ansShow * 100).toFixed(2)) : '',
-        occShow != null ? Number((occShow * 100).toFixed(2)) : '',
-        d.hcBlocked ? 'BLOCKED' : (rowStatus + (d.closed ? '' : ' (' + fmtPct(d.callWeightedAchPct, 0) + ')')),
-        driverTxt,
-        d.outboundVolume || 0, Number(obAhtVal.toFixed(1)), Number((d.outboundHours || 0).toFixed(2)),
-        obSimOffShow != null ? Number(obSimOffShow.toFixed(1)) : '',
-        obHandledShow != null ? Number(obHandledShow.toFixed(1)) : ''
+        d.date, d.offered, n1(r.offered), r.answered == null ? 'N/A' : n1(r.answered),
+        n1(d.aht), n1(d.workloadHours, 2), d.dailyReqHC, d.dailySchedHC, dailyGap != null ? dailyGap : '', n1(d.availPeak, 2),
+        p100(r.sl), d.overloaded && !isSim ? 'N/A' : n1(r.asa, 2), d.overloaded && !isSim ? 'N/A (overloaded)' : p100(r.ans), p100(r.occ),
+        d.hcBlocked ? 'BLOCKED' : achTxt, driverTxt,
+        d.outboundVolume || 0, n1(obAhtVal), n1(d.outboundHours || 0, 2), n1(obOffShow), n1(obDoneShow)
       ]);
-      var tr = el('tr', { class: rowMet && !d.hcBlocked ? '' : 'row-miss' }, [
+      var num = function (text, title, cls) { return el('td', { class: 'num right' + (cls ? ' ' + cls : ''), text: text, title: title || '' }); };
+      return el('tr', { class: r.met && !d.hcBlocked ? '' : 'row-miss' }, [
         el('td', { class: 'num', text: d.date }),
-        el('td', { class: 'num right', text: fmtNum(d.offered, 0), title: 'Uploaded CSV inbound volume.' }),
-        el('td', { class: 'num right', text: ibSimOffShow != null ? fmtNum(ibSimOffShow, 0) : '—', title: 'Simulated mean inbound offered (' + (sim && sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ').' }),
-        el('td', { class: 'num right', text: ibSimAnsShow != null ? fmtNum(ibSimAnsShow, 0) : '—', title: 'Simulated mean inbound answered (always ≤ Sim Off).' }),
-        el('td', { class: 'num right', text: fmtSec(d.aht, 0) }),
-        el('td', { class: 'num right', text: d.workloadHours.toFixed(1) + 'h' }),
-        el('td', { class: 'num right', text: d.dailyReqHC, title: 'Daily required scheduled HC (includes IB + OB workload).' }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : d.dailySchedHC }),
-        el('td', { class: 'num right ' + gapCls, text: d.hcBlocked ? 'BLOCKED' : fmtSigned(dailyGap, 0), title: 'Gap = Scheduled − Required (negative = shortage).' }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : d.availPeak.toFixed(1) }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(slShow) }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtSec(asaShow) }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(ansShow) }),
-        el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(occShow) }),
-        el('td', { class: 'right' }, [el('span', { class: d.closed ? 'muted' : (rowMet && !d.hcBlocked ? 'st-met' : 'st-miss'), title: 'MET/MISS follows the ' + (showSim ? 'simulated' : 'analytical') + ' figures in this row. The % is the analytical call-weighted achievement.', text: d.hcBlocked ? 'BLOCKED' : (rowStatus + (d.closed ? '' : ' · ' + fmtPct(d.callWeightedAchPct, 0))) })]),
+        num(fmtNum(d.offered, 0), 'Uploaded CSV inbound volume.'),
+        num(fmtNum(r.offered, 0), srcName + ' inbound offered.'),
+        num(ansTxt, srcName + ' inbound answered.'),
+        num(fmtSec(d.aht, 0)),
+        num(d.workloadHours.toFixed(1) + 'h'),
+        num(String(d.dailyReqHC), 'Daily required scheduled HC (includes IB + OB workload).'),
+        num(d.hcBlocked ? 'BLOCKED' : String(d.dailySchedHC)),
+        num(d.hcBlocked ? 'BLOCKED' : fmtSigned(dailyGap, 0), 'Gap = Scheduled − Required (negative = shortage).', gapCls),
+        num(d.hcBlocked ? 'BLOCKED' : d.availPeak.toFixed(1)),
+        num(d.hcBlocked ? 'BLOCKED' : fmtPct(r.sl)),
+        num(d.hcBlocked ? 'BLOCKED' : asaTxt),
+        num(d.hcBlocked ? 'BLOCKED' : ansPctTxt),
+        num(d.hcBlocked ? 'BLOCKED' : fmtPct(r.occ)),
+        el('td', { class: 'right' }, [el('span', { class: d.closed ? 'muted' : (r.met && !d.hcBlocked ? 'st-met' : 'st-miss'), title: 'MET/MISS and % (call-weighted) follow the ' + srcName.toLowerCase() + ' figures.', text: d.hcBlocked ? 'BLOCKED' : achTxt })]),
         el('td', { class: 'muted', text: driverTxt }),
-        el('td', { class: 'num right', text: fmtNum(d.outboundVolume || 0, 0), title: 'Uploaded CSV outbound volume.' }),
-        el('td', { class: 'num right', text: obHasData ? fmtSec(obAhtVal, 0) : '—' }),
-        el('td', { class: 'num right', text: (d.outboundHours || 0).toFixed(1) + 'h' }),
-        el('td', { class: 'num right', text: obSimOffShow != null ? fmtNum(obSimOffShow, 0) : '—', title: 'Simulated mean outbound offered (' + (sim && sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ').' }),
-        el('td', { class: 'num right', text: obHandledShow != null ? fmtNum(obHandledShow, 0) : '—', title: obHandledTitle })
+        num(fmtNum(d.outboundVolume || 0, 0), 'Uploaded CSV outbound volume.'),
+        num(obHasData ? fmtSec(obAhtVal, 0) : '—'),
+        num((d.outboundHours || 0).toFixed(1) + 'h'),
+        num(obOffShow != null ? fmtNum(obOffShow, 0) : '—', srcName + ' outbound offered.'),
+        num(obDoneShow != null ? fmtNum(obDoneShow, 0) : '—', obTitle)
       ]);
-      return tr;
     });
-    root.appendChild(el('div', { class: 'panel' + (STATE.resultsOutdated ? ' panel-stale' : '') }, [
+    var short = isSim ? 'Sim' : 'Plan';
+    var right = function (l) { return { label: l, cls: 'right' }; };
+    body.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: 'Daily Results Table' + (STATE.resultsOutdated ? ' · OUT OF DATE' : '') }),
-        el('span', { class: 'muted', text: 'Showing ' + (useSim ? 'simulated means (' + (sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ')' : 'analytical values') + ' · IB-first priority: max capacity allocated to IB, then OB' })
+        el('h2', { class: 'panel-title', text: 'Daily Results Table · ' + srcName + (rc.stale ? ' · OUT OF DATE' : '') }),
+        el('span', { class: 'muted', text: (isSim ? 'Simulated means over replications (' + (sim.arrivalMode === 'exact' ? 'exact CSV' : 'Poisson random') + ')' : 'Plan values') + ' · IB-first priority: max capacity allocated to IB, then OB' })
       ]),
       buildPagedTable({
         id: 'daily-results',
         headers: [
-          { label: 'Date', cls: '' }, { label: 'IB Vol (CSV)', cls: 'right' },
-          { label: 'Sim Off', cls: 'right' }, { label: 'Sim Ans', cls: 'right' },
-          { label: 'AHT', cls: 'right' },
-          { label: 'Workload', cls: 'right' }, { label: 'Required', cls: 'right' }, { label: 'Scheduled', cls: 'right' },
-          { label: 'Gap', cls: 'right' },
-          { label: 'Avail Peak', cls: 'right' }, { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
-          { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
-          { label: 'Achievement', cls: 'right' }, { label: 'Primary Driver', cls: '' },
-          { label: 'OB Vol (CSV)', cls: 'right' }, { label: 'OB AHT', cls: 'right' },
-          { label: 'OB Workload', cls: 'right' }, { label: 'Sim OB Off', cls: 'right' },
-          { label: 'OB Handled', cls: 'right' }
+          { label: 'Date', cls: '' }, right('IB Vol (CSV)'), right(short + ' Off'), right(short + ' Ans'), right('AHT'),
+          right('Workload'), right('Required (Plan)'), right('Scheduled (Plan)'), right('Gap (Plan)'), right('Avail Peak (Plan)'),
+          right('SL'), right('ASA'), right('Answer'), right('Total Occ'), right('Achievement'), { label: 'Primary Driver (Plan)', cls: '' },
+          right('OB Vol (CSV)'), right('OB AHT'), right('OB Workload'), right(short + ' OB Off'), right('OB Handled')
         ],
         rowNodes: dRows,
         exportRows: dExportRows,
-        exportName: 'queuelab-daily-results',
+        exportName: 'queuelab-daily-results-' + src.toLowerCase(),
         sheetName: 'Daily Results',
         defaultSize: 10,
         exportDisabled: isHcBlocked || hasIntegrityError,
@@ -9195,37 +9329,38 @@
     ]));
 
     // Heatmaps
-    root.appendChild(el('div', { class: 'panel' }, [
+    var metric = STATE.heatMetric || (vm.mode === 'ANSWER' ? 'ANSWER' : (vm.mode === 'ASA' ? 'ASA' : 'SL'));
+    var metricTitle = { SL: 'Interval Service Level Heatmap (%)', ANSWER: 'Interval Answer % Heatmap', ASA: 'Interval ASA Heatmap (seconds)' }[metric];
+    var metricNote = {
+      SL: 'Green ≥ SL target · Amber within 12pp · Red >12pp below target',
+      ANSWER: 'Green ≥ Answer % target · Amber within 12pp · Red >12pp below target',
+      ASA: 'Green ≤ ASA target · Amber up to 1.5× target · Red above'
+    }[metric];
+    body.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: usesAnswer(s.targetMode) ? 'Interval Answer % Heatmap' : (targetModeOf(s.targetMode) === 'ASA' ? 'Interval ASA Heatmap (seconds)' : 'Interval Service Level Heatmap (%)') }),
-        el('span', { class: 'muted', text: ({ SLA: 'Green ≥ SL target · Amber within 12pp · Red >12pp below target', SLA_ASA: 'Green = SL and ASA targets met · Amber SL within 12pp of target · Red >12pp below', ANSWER: 'Green ≥ Answer % target · Amber within 12pp · Red >12pp below target', ASA: 'Green ≤ ASA target · Amber up to 1.5× target · Red above' })[targetModeOf(s.targetMode)] + ' · Hover any cell for diagnosis' })
+        el('h2', { class: 'panel-title', text: metricTitle + ' · ' + srcName }),
+        el('div', { class: 'seg heat-metric' }, [['SL', 'SL'], ['ANSWER', 'Answer %'], ['ASA', 'ASA']].map(function (o) {
+          return el('button', { type: 'button', class: metric === o[0] ? 'active' : '', 'data-metric': o[0], onclick: function () { STATE.heatMetric = o[0]; renderResults(); } }, [o[1]]);
+        }))
       ]),
-      buildHeatmapTable(days, 'SL')
+      el('p', { class: 'panel-sub', text: metricNote + ' · ' + poolNote + ' · Hover a cell for details' }),
+      buildHeatmapTable(vm, metric)
     ]));
-    root.appendChild(el('div', { class: 'panel' }, [
+    body.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
-        el('h2', { class: 'panel-title', text: 'Interval Staffing Gap Heatmap (Effective Inbound − Required)' }),
-        el('span', { class: 'muted', text: 'Negative = deficit · Positive = surplus agents' })
+        el('h2', { class: 'panel-title', text: 'Staffing Gap Heatmap · ' + srcName + ' Effective Inbound − Required (Plan)' }),
+        el('span', { class: 'muted', text: 'Agents · Negative = deficit · Positive = surplus' })
       ]),
-      buildHeatmapTable(days, 'GAP')
+      buildHeatmapTable(vm, 'GAP')
     ]));
 
-    // Scenario & What-If Engine (never modifies baseline data)
+    // Scenario & What-If Engine (never modifies baseline data): current plan against current plan, sim against sim
+    var cur = isSim ? buildResultsModel('PLAN', resultsContext('PLAN').ctx, null) : vm;
+    var cs = STATE.settings;
     var sc = STATE.scenario;
     var scEval = buildScenarioEval();
-    var scOff = 0, scAns = 0, scAnsT = 0, scSh = 0, scAf = 0, scWait = 0, scReqSum = 0, scMiss = 0;
-    scEval.days.forEach(function (d) {
-      scOff += d.offered; scAns += d.answered; scReqSum += d.dailyReqHC; scMiss += d.missedIntervals;
-      if (d.asa != null) scWait += d.asa * d.answered;
-      d.intervals.forEach(function (iv) {
-        scAnsT += iv.calls * (iv.metrics.pAnsInT || 0);
-        scSh += iv.calls * (iv.metrics.pShortAbn || 0);
-        scAf += iv.calls * (iv.metrics.pAbnAfterT || 0);
-      });
-    });
-    var scSL = K.computeServiceLevel(s.slDef, scOff, scAns, scAnsT, scSh, scAf);
-    var scASA = scAns > 0 ? scWait / scAns : null;
-    var baseMiss = days.reduce(function (sum, d) { return sum + d.missedIntervals; }, 0);
+    var scm = buildResultsModel('PLAN', { settings: cs, evalRes: scEval }, null);
+    var countMiss = function (list) { return list.reduce(function (sum, d) { return sum + d.missedIntervals; }, 0); };
 
     function presetSel(lbl, key, items) {
       return el('div', { class: 'field' }, [
@@ -9234,11 +9369,22 @@
           items.map(function (it) { return el('option', { value: String(it[0]), text: it[1], selected: Math.abs(sc[key] - it[0]) < 1e-6 }); }))
       ]);
     }
+    var x100 = function (v) { return v == null ? null : v * 100; };
+    var scItems = [
+      ['Offered Calls', cur.week.offered, scm.week.offered, 0, ''],
+      ['Req Daily HC Sum', cur.planTotals.reqDaily, scm.planTotals.reqDaily, 0, ''],
+      ['Analytical SL (' + cs.slDef + ')', x100(cur.week.sl), x100(scm.week.sl), 1, 'pp'],
+      ['Analytical ASA', cur.week.asa, scm.week.asa, 1, 's'],
+      ['Answer %', x100(cur.week.ans), x100(scm.week.ans), 1, 'pp'],
+      ['Missed Intervals', countMiss(STATE.evalRes.days), countMiss(scEval.days), 0, '']
+    ];
+    if (STATE.scenarioSimRes) scItems.push(['Simulated SL Mean', STATE.simRes && !STATE.simOutdated ? x100(STATE.simRes.overall.sl.mean) : null, x100(STATE.scenarioSimRes.overall.sl.mean), 1, 'pp']);
+    var fx = function (v, k) { return v == null ? '' : Number(v.toFixed(k)); };
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Scenario & What-If Analysis' }),
-          el('p', { class: 'panel-sub', text: 'Tests parameter shifts against baseline without modifying your source forecast.' })
+          el('h2', { class: 'panel-title', text: 'Scenario & What-If Analysis · Plan' }),
+          el('p', { class: 'panel-sub', text: 'Tests parameter shifts against the current plan without modifying your source forecast. A simulated row compares simulation with simulation.' })
         ]),
         el('div', { class: 'row' }, [
           el('button', { class: 'btn btn-sm', onclick: function () {
@@ -9257,43 +9403,43 @@
         presetSel('Outbound', 'obMult', [[0, '0× (Off)'], [0.5, '0.5×'], [1, '1.0×'], [1.5, '1.5×'], [2, '2.0×']])
       ]),
       el('div', { class: 'grid grid-2' }, [
-        (function () {
-          var scItems = [
-            ['Offered Calls', wOff, scOff, 0, ''],
-            ['Req Daily HC Sum', wReqDaily, scReqSum, 0, ''],
-            ['Analytical SL (' + s.slDef + ')', (wSL.sl || 0) * 100, (scSL.sl || 0) * 100, 1, 'pp'],
-            ['Analytical ASA', wASA || 0, scASA || 0, 1, 's'],
-            ['Answer %', (wSL.answerPct || 0) * 100, (scSL.answerPct || 0) * 100, 1, 'pp'],
-            ['Missed Intervals', baseMiss, scMiss, 0, '']
-          ];
-          if (STATE.scenarioSimRes) scItems.push(['Simulated SL Mean', (sim ? sim.overall.sl.mean : 0) * 100, (STATE.scenarioSimRes.overall.sl.mean || 0) * 100, 1, 'pp']);
-          return buildPagedTable({
-            id: 'scenario-cmp',
-            headers: [{ label: 'Metric', cls: '' }, { label: 'Baseline', cls: 'right' }, { label: 'Scenario', cls: 'right' }, { label: 'Delta', cls: 'right' }],
-            rowNodes: scItems.map(function (it) { return scRow(it[0], it[1], it[2], it[3], it[4]); }),
-            exportRows: scItems.map(function (it) { return [it[0], Number(it[1].toFixed(it[3])), Number(it[2].toFixed(it[3])), Number((it[2] - it[1]).toFixed(it[3]))]; }),
-            exportName: 'queuelab-scenario',
-            sheetName: 'Scenario',
-            defaultSize: 10
-          });
-        })(),
+        buildPagedTable({
+          id: 'scenario-cmp',
+          headers: [{ label: 'Metric', cls: '' }, { label: 'Baseline', cls: 'right' }, { label: 'Scenario', cls: 'right' }, { label: 'Delta', cls: 'right' }],
+          rowNodes: scItems.map(function (it) { return scRow(it[0], it[1], it[2], it[3], it[4]); }),
+          exportRows: scItems.map(function (it) { return [it[0], fx(it[1], it[3]), fx(it[2], it[3]), it[1] == null || it[2] == null ? '' : fx(it[2] - it[1], it[3])]; }),
+          exportName: 'queuelab-scenario',
+          sheetName: 'Scenario',
+          defaultSize: 10
+        }),
         el('div', { class: 'chart-box' }, [
           chartMultiDayBarSVG(['SL %', 'Answer %', 'Interval Ach %'], [
-            { name: 'Baseline', values: [wSL.sl, wSL.answerPct, ach.intervalAchievement.pct], color: '#7DA2D6' },
-            { name: 'Scenario', values: [scSL.sl, scSL.answerPct, scEval.achievement.intervalAchievement.pct], color: '#E11D2E' }
-          ], 1.0, true, usesAnswer(s.targetMode) ? s.targetAnswer : (usesSL(s.targetMode) ? s.targetSL : null))
+            { name: 'Baseline (Plan)', values: [cur.week.sl, cur.week.ans, cur.ach.interval.pct], color: '#7DA2D6' },
+            { name: 'Scenario (Plan)', values: [scm.week.sl, scm.week.ans, scm.ach.interval.pct], color: '#E11D2E' }
+          ], 1.0, true, usesAnswer(cs.targetMode) ? cs.targetAnswer : (usesSL(cs.targetMode) ? cs.targetSL : null))
         ])
       ])
     ]));
   }
 
+  /* Plan driver of a day: the first interval the plan misses */
+  function driverText(r) {
+    var d = r.d;
+    if (d.hcBlocked) return 'HC ambiguous (DAILY_POOL)';
+    if (d.closed) return 'Closed day';
+    if (r.met) return '—';
+    var miss = d.intervals.find(function (x) { return !x.targetMet && x.diagnosis; });
+    return miss ? miss.diagnosis.primary : 'None (plan intervals met)';
+  }
+
   function scRow(lbl, b, sc, dec, unit) {
-    var d = sc - b;
+    var d = b == null || sc == null ? null : sc - b;
+    var show = function (v) { return v == null ? '—' : v.toFixed(dec) + (unit === 'pp' ? '%' : unit); };
     return el('tr', null, [
       el('td', { text: lbl }),
-      el('td', { class: 'num right', text: b.toFixed(dec) + (unit === 'pp' ? '%' : unit) }),
-      el('td', { class: 'num right', text: sc.toFixed(dec) + (unit === 'pp' ? '%' : unit) }),
-      el('td', { class: 'num right ' + (Math.abs(d) < 1e-6 ? 'muted' : ''), text: (d > 0 ? '+' : '') + d.toFixed(dec) + unit })
+      el('td', { class: 'num right', text: show(b) }),
+      el('td', { class: 'num right', text: show(sc) }),
+      el('td', { class: 'num right ' + (d == null || Math.abs(d) < 1e-6 ? 'muted' : ''), text: d == null ? '—' : (d > 0 ? '+' : '') + d.toFixed(dec) + unit })
     ]);
   }
 
@@ -9492,10 +9638,15 @@
     return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0') + (dayOff ? ' (' + (dayOff > 0 ? '+' : '') + dayOff + 'd)' : '');
   }
 
+  /* Settings a stored run was made with (current ones only when there is no run) */
+  function runSettings() { return STATE.simRes && STATE.simRes.run ? STATE.simRes.run.settings : STATE.settings; }
+
   function renderSimQueue() {
     var root = document.getElementById('view-simqueue');
     clearNode(root);
+    root.classList.toggle('results-stale', Boolean(STATE.simRes && STATE.simOutdated));
     var sim = STATE.simRes;
+    var rs = runSettings();
     var logs = sim && sim.callLogs ? sim.callLogs : null;
     var dates = logs ? Object.keys(logs) : [];
     if (!sim || dates.length === 0) {
@@ -9549,14 +9700,14 @@
     }
     if (isAllDates) {
       var totInSL = 0, totAbnAfter = 0;
-      var tSLSec = STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20;
+      var tSLSec = rs.targetSLSec != null ? rs.targetSLSec : 20;
       for (var si = 0; si < allCalls.length; si++) {
         var sc = allCalls[si];
         if (sc.type !== 'Inbound') continue;
         if (sc.status === 'Answered' && sc.inSL === true) totInSL++;
         if (sc.status === 'Abandoned' && sc.waitSec != null && sc.waitSec > tSLSec + 1e-9) totAbnAfter++;
       }
-      var slResSq = K.computeServiceLevel(STATE.settings.slDef, m.offered, m.answered, totInSL, m.shortAbandons, totAbnAfter);
+      var slResSq = K.computeServiceLevel(rs.slDef, m.offered, m.answered, totInSL, m.shortAbandons, totAbnAfter);
       m.sl = slResSq.sl;
       m.asa = ansSumSq > 0 ? waitSumSq / ansSumSq : null;
     } else if (logs[sq.date] && logs[sq.date].metrics) {
@@ -9583,10 +9734,10 @@
 
     // Summary KPIs for selected date / All dates (Replication 1)
     var csvInRef = null, csvObRef = null;
-    if (STATE.evalRes && STATE.evalRes.days) {
+    if (sim.run) {
       var activeDateSet = {};
       for (var ad = 0; ad < activeDates.length; ad++) activeDateSet[activeDates[ad]] = true;
-      var matchedDays = STATE.evalRes.days.filter(function (dd) { return activeDateSet[dd.date]; });
+      var matchedDays = sim.run.evalRes.days.filter(function (dd) { return activeDateSet[dd.date]; });
       if (matchedDays.length > 0) {
         csvInRef = matchedDays.reduce(function (s, dd) { return s + (dd.offered || 0); }, 0);
         csvObRef = matchedDays.reduce(function (s, dd) { return s + (dd.outboundVolume || 0); }, 0);
@@ -9595,9 +9746,9 @@
     root.appendChild(el('div', { class: 'kpi-grid' }, [
       makeKpi('Offered (IN)', fmtNum(m.offered || 0, 0), 'Rep 1 · ' + dateLabel + (csvInRef != null ? (' · CSV ' + fmtNum(csvInRef, 0)) : '')),
       makeKpi('Answered (IN)', fmtNum(m.answered || 0, 0), 'Handled by agents (≤ Rep 1 offered)'),
-      makeKpi('Abandoned', fmtNum(m.abandoned || 0, 0), 'Short abn: ' + fmtNum(m.shortAbandons || 0, 0) + (((m.blocked || 0) > 0 || STATE.settings.model === 'ERLANG_B') ? ' · Blocked: ' + fmtNum(m.blocked || 0, 0) : '')),
+      makeKpi('Abandoned', fmtNum(m.abandoned || 0, 0), 'Short abn: ' + fmtNum(m.shortAbandons || 0, 0) + (((m.blocked || 0) > 0 || rs.model === 'ERLANG_B') ? ' · Blocked: ' + fmtNum(m.blocked || 0, 0) : '')),
       makeKpi('OB Offered / Done', fmtNum(m.outboundOffered || 0, 0) + ' / ' + fmtNum(m.outboundCalls || 0, 0), (csvObRef != null ? ('CSV ' + fmtNum(csvObRef, 0) + ' · ') : '') + ((m.outboundUnfinished || 0) > 0 ? m.outboundUnfinished + ' unfinished' : (m.outboundCarriedOut > 0 ? 'None unfinished' : 'All handled')) + (m.outboundCarriedIn > 0 ? ' · ' + m.outboundCarriedIn + ' carried in' : '') + (m.outboundCarriedOut > 0 ? ' · ' + m.outboundCarriedOut + ' carried over' : '')),
-      makeKpi('Rep 1 SL', fmtPct(m.sl), 'Def ' + STATE.settings.slDef + ' · T=' + (STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20) + 's'),
+      makeKpi('Rep 1 SL', fmtPct(m.sl), 'Def ' + rs.slDef + ' · T=' + (rs.targetSLSec != null ? rs.targetSLSec : 20) + 's'),
       makeKpi('Rep 1 ASA', fmtSec(m.asa), 'Max wait ' + fmtSec(m.maxWait))
     ]));
 
@@ -9722,6 +9873,7 @@
   }
 
   function renderSimAgents() {
+    document.getElementById('view-simagents').classList.toggle('results-stale', Boolean(STATE.simRes && STATE.simOutdated));
     var root = document.getElementById('view-simagents');
     clearNode(root);
     var sim = STATE.simRes;
@@ -10373,32 +10525,38 @@
     STATE.replay.playing = false;
   }
 
-  function computeReplayState(log, upToIdx) {
+  function computeReplayState(log, upToIdx, set) {
+    set = set || runSettings();
     var states = new Array(log.agentCount);
     for (var i = 0; i < log.agentCount; i++) states[i] = 'OFF_SHIFT';
-    var q = 0, offered = 0, answered = 0, ansT = 0, abandoned = 0, maxWait = 0;
-    var T = STATE.settings.targetSLSec != null ? STATE.settings.targetSLSec : 20;
+    var q = 0, offered = 0, answered = 0, ansT = 0, abandoned = 0, blocked = 0, shortAbn = 0, abnAfterT = 0, maxWait = 0;
+    var T = set.targetSLSec != null ? set.targetSLSec : 20;
+    var sT = set.shortAbandonSec != null ? set.shortAbandonSec : 5;
+    var queued = new Set();
     var tNow = log.openSec;
     var lim = Math.min(upToIdx, log.events.length - 1);
     for (var k = 0; k <= lim; k++) {
       var ev = log.events[k];
       tNow = ev.t;
-      if (ev.type === 'AGENT') states[ev.agentIdx] = ev.state;
-      else if (ev.type === 'ARR_Q') { offered++; q = ev.q; }
+      if (ev.type === 'AGENT') { states[ev.agentIdx] = ev.state; continue; }
+      // Every call is offered once: when it queues, or when it ends without having queued
+      if (!queued.has(ev.callId)) { queued.add(ev.callId); offered++; }
+      if (ev.type === 'ARR_Q') q = ev.q;
       else if (ev.type === 'ANS') {
         answered++;
-        if (ev.wait <= 1e-6) offered++;
         if (ev.wait <= T + 1e-9) ansT++;
         if (ev.wait > maxWait) maxWait = ev.wait;
         q = ev.q;
       } else if (ev.type === 'ABN') {
         abandoned++;
+        if (ev.wait <= sT + 1e-9) shortAbn++;
+        if (ev.wait > T + 1e-9) abnAfterT++;
         if (ev.wait > maxWait) maxWait = ev.wait;
         q = ev.q;
-      }
+      } else if (ev.type === 'BLK') blocked++;
     }
-    var sl = K.computeServiceLevel(STATE.settings.slDef, offered, answered, ansT, 0, abandoned);
-    return { tNow: tNow, states: states, q: q, offered: offered, answered: answered, abandoned: abandoned, sl: sl.sl, maxWait: maxWait };
+    var sl = K.computeServiceLevel(set.slDef, offered, answered, ansT, shortAbn, abnAfterT);
+    return { tNow: tNow, states: states, q: q, offered: offered, answered: answered, abandoned: abandoned, blocked: blocked, shortAbandons: shortAbn, sl: sl.sl, maxWait: maxWait };
   }
 
   function updateLiveFrame() {
@@ -10410,7 +10568,7 @@
     rp.idx = Math.max(0, Math.min(rp.idx, totalEv - 1));
     var st = computeReplayState(log, rp.idx);
 
-    LIVE_UI.subEl.textContent = 'Event ' + (rp.idx + 1) + ' / ' + totalEv + ' · Actual discrete-event simulation log';
+    LIVE_UI.subEl.textContent = 'Event ' + (rp.idx + 1) + ' / ' + totalEv + ' · Actual discrete-event simulation log (Rep 1)' + (log.truncated ? ' · log truncated' : '') + (STATE.simOutdated ? ' · OUT OF DATE, run settings: ' + modelLabel(runSettings().model) + ', ' + targetSummary(runSettings()) : '');
     LIVE_UI.playBtn.textContent = rp.playing ? 'Pause' : 'Play';
     LIVE_UI.playBtn.classList.toggle('btn-primary', !rp.playing);
     LIVE_UI.slider.max = String(Math.max(0, totalEv - 1));
@@ -10422,7 +10580,8 @@
     LIVE_UI.kpiAns.textContent = String(st.answered);
     LIVE_UI.kpiAbn.textContent = String(st.abandoned);
     LIVE_UI.kpiSL.textContent = fmtPct(st.sl);
-    LIVE_UI.kpiSLSub.textContent = 'Def ' + STATE.settings.slDef;
+    var rs = runSettings();
+    LIVE_UI.kpiSLSub.textContent = 'Def ' + rs.slDef + ' · T=' + rs.targetSLSec + 's' + (STATE.simOutdated ? ' · last run' : '');
     LIVE_UI.kpiWait.textContent = fmtSec(st.maxWait);
 
     var svg = LIVE_UI.svg;
@@ -10462,6 +10621,7 @@
 
   function renderLive() {
     var root = document.getElementById('view-live');
+    root.classList.toggle('results-stale', Boolean(STATE.simRes && STATE.simOutdated));
     if (!STATE.simRes || !STATE.simRes.replay) {
       stopReplayTimer();
       LIVE_UI = null;
@@ -10531,7 +10691,7 @@
       var kQ = makeLiveKpi('Queue Length', 'FIFO waiting');
       var kAns = makeLiveKpi('Answered', 'Running count');
       var kAbn = makeLiveKpi('Abandoned', 'Running count');
-      var kSL = makeLiveKpi('Running SL', 'Def ' + STATE.settings.slDef);
+      var kSL = makeLiveKpi('Running SL', 'Def ' + runSettings().slDef);
       var kWait = makeLiveKpi('Longest Wait', 'Max wait so far');
       var svg = svgEl('svg', { viewBox: '0 0 820 250' });
 
@@ -10659,19 +10819,33 @@
   /* =========================================================================
    * EXPORTS (formula-injection protected CSV via DT.toCsv)
    * ========================================================================= */
-  function exportResultsCSV(days) {
+  function exportResultsCSV() {
     if (STATE.evalRes && STATE.evalRes.hcBlocked) { showNotice('Export blocked: resolve DAILY_POOL HC ambiguity first.', 'err'); return; }
-    var headers = ['Date', 'IB_Vol_CSV', 'Sim_Offered', 'Sim_Answered', 'AHT_s', 'Workload_h', 'Req_Daily_HC', 'Sched_Daily_HC', 'Gap_Daily_HC', 'Avail_Peak', 'SL_Def', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'OB_Vol_CSV', 'Outbound_AHT_s', 'Outbound_Workload_h', 'Sim_OB_Offered', 'Outbound_Handled'];
-    var sim = STATE.simRes && !STATE.simOutdated ? STATE.simRes : null;
-    var rows = days.map(function (d, idx) {
-      var sm = sim && sim.daySummaries && sim.daySummaries[idx] ? sim.daySummaries[idx] : null;
-      var obAht = d.outboundAHT != null ? d.outboundAHT : (d.outboundVolume > 0 ? d.outboundHours * 3600 / d.outboundVolume : 0);
-      var simOff = (sm && !d.hcBlocked && sm.offered != null) ? sm.offered.toFixed(1) : '';
-      var simAns = (sm && !d.hcBlocked && sm.answered != null) ? sm.answered.toFixed(1) : '';
-      var simObOff = (sm && d.outboundVolume > 0 && d.outboundHours > 0 && sm.outboundOffered != null) ? sm.outboundOffered.toFixed(1) : '';
-      var obHandled = (sm && d.outboundVolume > 0 && d.outboundHours > 0) ? sm.outboundCalls.toFixed(1) : '';
-      var dailyGap = d.hcBlocked ? '' : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
-      return [d.date, d.offered, simOff, simAns, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, dailyGap, d.availPeak.toFixed(2), STATE.settings.slDef, d.sl != null ? d.sl.toFixed(4) : '', d.asa != null ? d.asa.toFixed(2) : '', d.answerPct != null ? d.answerPct.toFixed(4) : '', d.abandonPct != null ? d.abandonPct.toFixed(4) : '', d.inboundOccupancy != null ? d.inboundOccupancy.toFixed(4) : '', d.totalOccupancy != null ? d.totalOccupancy.toFixed(4) : '', d.targetMet ? 'MET' : 'MISS', d.intervalAchPct != null ? d.intervalAchPct.toFixed(4) : '', d.callWeightedAchPct != null ? d.callWeightedAchPct.toFixed(4) : '', d.outboundVolume, obAht.toFixed(1), (d.outboundHours || 0).toFixed(2), simObOff, obHandled];
+    var rc = resultsContext(), s = rc.ctx.settings;
+    var plan = buildResultsModel('PLAN', rc.ctx, null);
+    var sim = rc.sim && !rc.sim.integrityError ? buildResultsModel('SIM', rc.ctx, rc.sim) : null;
+    var n = function (v, k) { return v == null ? '' : v.toFixed(k); };
+    var headers = ['Date', 'Source', 'Run_Status', 'Model', 'SL_Def', 'T_s', 'Target_Mode', 'Target_SL', 'Target_ASA_s', 'Target_Answer',
+      'IB_Vol_CSV', 'AHT_s', 'Workload_h', 'Req_Daily_HC_Plan', 'Sched_Daily_HC_Plan', 'Gap_Daily_HC_Plan', 'Avail_Peak_Plan', 'Primary_Driver_Plan', 'OB_Vol_CSV', 'Outbound_AHT_s', 'Outbound_Workload_h'];
+    var pairs = ['Offered', 'Answered', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'OB_Offered', 'OB_Handled'];
+    pairs.forEach(function (p) { headers.push(p + '_Sim', p + '_Plan'); });
+    var cells = function (m, i, isSim) {
+      if (!m) return pairs.map(function () { return ''; });
+      var r = m.days[i], d = r.d, sm = isSim ? rc.sim.daySummaries[i] : null;
+      var ob = d.outboundVolume > 0 && d.outboundHours > 0;
+      var over = !isSim && d.overloaded;
+      return [n(r.offered, 1), over ? 'N/A' : n(r.answered, 1), n(r.sl, 4), over ? 'N/A' : n(r.asa, 2), over ? 'N/A' : n(r.ans, 4), n(r.abnPct, 4), n(r.inOcc, 4), n(r.occ, 4),
+        d.closed ? 'CLOSED' : (r.met ? 'MET' : 'MISS'), n(r.ivAch, 4), n(r.cwPct, 4), ob ? (isSim ? n(sm.outboundOffered, 1) : String(d.outboundVolume)) : '', ob && isSim ? n(sm.outboundCalls, 1) : ''];
+    };
+    var shown = rc.src === 'SIM' ? sim || plan : plan;
+    var rows = plan.days.map(function (r, i) {
+      var d = r.d;
+      var row = [d.date, rc.src, !rc.sim ? 'no valid run' : (rc.stale ? 'stale run' : 'current'), s.model, s.slDef, s.targetSLSec, targetModeOf(s.targetMode), d.targetSL, d.targetASA, d.targetAnswer,
+        d.offered, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC), d.availPeak.toFixed(2), driverText(shown.days[i]),
+        d.outboundVolume, (d.outboundAHT || 0).toFixed(1), (d.outboundHours || 0).toFixed(2)];
+      var a = cells(sim, i, true), b = cells(plan, i, false);
+      a.forEach(function (v, k) { row.push(v, b[k]); });
+      return row;
     });
     downloadText('queuelab-results.csv', DT.toCsv(headers, rows), 'text/csv;charset=utf-8');
   }
@@ -10886,7 +11060,7 @@
     return { whileTyping: seen.join('|'), committed: shown };
   }
 
-  window.WFM_UI = { buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
