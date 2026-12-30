@@ -1034,8 +1034,8 @@
     if (!isFiniteNum(theta) || theta <= 0) {
       var resB = evalErlangB(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
       resB.model = 'ERLANG_A';
-      resB.note = 'avgPatience <= 0 treated as Erlang B';
-      return resB;
+      resB.note = 'avgPatience <= 0: Erlang B loss, counted as short abandons';
+      return zeroPatience(resB, slDef);
     }
     if (theta > aht * 1e5 && c > a) {
       var resC = evalErlangC(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
@@ -1259,6 +1259,16 @@
   }
 
   /* Exact Erlang B (no waiting queue). Blocked calls leave at t = 0. */
+  /* Zero patience: a caller who finds no free agent is lost at once. The DES counts that as an abandon with
+   * wait 0, which is a short abandon (0 <= threshold); the plan uses the same rule as for any patience <= threshold. */
+  function zeroPatience(res, slDef) {
+    if (!(res.erlangs > 0)) return res;
+    var p = res.pAbandon, sl = computeServiceLevel(slDef, 1, res.pAnswer, res.pAnsInT, p, 0);
+    res.pShortAbn = p; res.pAbnAfterT = 0; res.sl = sl.sl; res.answerPct = sl.answerPct;
+    delete res.pBlock; delete res.blockPct;
+    return res;
+  }
+
   function evalErlangB(c, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef) {
     var iv = intervalSec > 0 ? intervalSec : 1800;
     var a = (calls > 0 && aht > 0) ? (calls * aht / iv) : 0;
@@ -1310,7 +1320,7 @@
       return {
         model: 'ERLANG_C', status: nAgents > 0 ? 'UNSTABLE' : 'NO_AGENTS', stable: false, agents: nAgents, erlangs: a,
         pw: 1, pAbandon: 0, pAnswer: nAgents > 0 ? 1 : 0, pAnsInT: 0, pShortAbn: 0, pAbnInT: 0, pAbnAfterT: 0,
-        sl: 0, answerPct: nAgents > 0 ? 1 : 0, abandonPct: 0, asa: null,
+        sl: 0, answerPct: null, abandonPct: 0, asa: null,
         occupancy: null, offeredOccupancy: unstOffOcc, realizedOccupancy: null, slDef: slDef || 'A',
         carriedErlangs: nAgents,
         note: nAgents > 0
@@ -1367,8 +1377,8 @@
     if (!isFiniteNum(D) || D <= 0) {
       var rB = evalErlangB(nAgents, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
       rB.model = 'ERLANG_AMAX';
-      rB.note = 'maxPatience <= 0 equals Erlang B';
-      return rB;
+      rB.note = 'maxPatience <= 0: Erlang B loss, counted as short abandons';
+      return zeroPatience(rB, slDef);
     }
     if (D > aht * 1e5 && nAgents > a) {
       var rC = evalErlangC(nAgents, calls, aht, targetSLSec, shortAbandonSec, intervalSec, slDef);
@@ -1849,24 +1859,35 @@
     if (iv.targetMet) return { primary: 'None (Target Met)', factors: [] };
     var cap = iv.capacity || {};
     var factors = [];
-    var baseSL = iv.metrics && iv.metrics.sl != null ? iv.metrics.sl : 0;
+    var ivSec = settings.intervalSec > 0 ? settings.intervalSec : 1800;
+    var mode = (settings.targetMode || 'SLA_ASA').toUpperCase();
+    var base = iv.metrics || {};
+    var asaTarget = settings.targetASA != null ? settings.targetASA : 20;
+    // Gain is judged on the metric of the chosen target (SLA + ASA: SL, or ASA when SL is already met)
+    var metric = mode === 'ANSWER' ? 'answerPct' : (mode === 'ASA' ? 'asa' : 'sl');
+    if (mode === 'SLA_ASA' && base.sl != null && base.sl >= (settings.targetSL != null ? settings.targetSL : 0.8) - 1e-12 && !(base.asa != null && base.asa <= asaTarget + 1e-12)) metric = 'asa';
+    var onePoint = metric === 'asa' ? 1 : 0.01; // 1 second of ASA, or 1 percentage point
+    function metricGain(res) {
+      if (metric === 'asa') return (base.asa != null ? base.asa : ivSec) - (res.asa != null ? res.asa : ivSec);
+      return (res[metric] != null ? res[metric] : 0) - (base[metric] != null ? base[metric] : 0);
+    }
 
-    function testDelta(name, newCalls, newAht, newEffIn, newShrink, newAdh, newObE) {
-      var res = evaluateModel({
-        model: settings.model,
-        agents: Math.max(0, newEffIn),
-        calls: newCalls,
-        aht: newAht,
-        maxPatience: iv.maxPatience,
-        avgPatience: iv.avgPatience,
-        targetSLSec: settings.targetSLSec,
-        shortAbandonSec: settings.shortAbandonSec,
-        intervalSec: settings.intervalSec || 1800,
-        slDef: settings.slDef
-      });
-      var gain = (res.sl != null ? res.sl : 0) - baseSL;
-      var fixed = meetsTarget(res, settings);
-      return { name: name, gain: gain, fixed: fixed, newSL: res.sl };
+    function testDelta(name, newCalls, newAht, newEffIn) {
+      // Same floor/ceil interpolation as evaluatePlan: the Erlang models take whole agents
+      var agents = Math.max(0, newEffIn), lo = Math.floor(agents), frac = agents - lo;
+      var p = {
+        model: settings.model, agents: lo, calls: newCalls, aht: newAht,
+        maxPatience: iv.maxPatience, avgPatience: iv.avgPatience,
+        targetSLSec: settings.targetSLSec, shortAbandonSec: settings.shortAbandonSec,
+        intervalSec: ivSec, slDef: settings.slDef
+      };
+      var res = evaluateModel(p);
+      if (frac > 1e-9 && newCalls > 0) {
+        var hi = evaluateModel(Object.assign({}, p, { agents: lo + 1 }));
+        var mix = function (x, y) { return (x != null && y != null) ? x + (y - x) * frac : (y != null ? y : x); };
+        res = { sl: mix(res.sl, hi.sl), answerPct: mix(res.answerPct, hi.answerPct), asa: res.status === 'UNSTABLE' ? null : mix(res.asa, hi.asa) };
+      }
+      return { name: name, gain: metricGain(res), fixed: meetsTarget(res, settings), newSL: res.sl };
     }
 
     var effIn = cap.effectiveInboundAgents || 0;
@@ -1875,7 +1896,7 @@
       return { primary: 'Insufficient operating hours', factors: [{ name: 'No scheduled agents in interval', gain: 1, fixed: true }] };
     }
     if (iv.reqEffInbound != null && effIn < iv.reqEffInbound - 1e-6) {
-      factors.push(testDelta('Insufficient staffing (+1 agent)', iv.calls, iv.aht, effIn + 1));
+      factors.push(testDelta('Insufficient staffing (+10% agents, at least 1)', iv.calls, iv.aht, effIn + Math.max(1, effIn * 0.1)));
     }
     if (iv.aht > 0) {
       factors.push(testDelta('Excessive AHT (-10% AHT)', iv.calls, iv.aht * 0.9, effIn));
@@ -1884,11 +1905,11 @@
       factors.push(testDelta('High offered load (-10% volume)', iv.calls * 0.9, iv.aht, effIn));
     }
     if (iv.shrinkage >= 0.05) {
-      var sCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage - 0.05, iv.adherence, iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
+      var sCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage - 0.05, iv.adherence, iv.calls * iv.aht, obE * ivSec, ivSec, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
       factors.push(testDelta('High shrinkage (-5pp shrinkage)', iv.calls, iv.aht, sCap.effectiveInboundAgents));
     }
     if (iv.adherence <= 0.95) {
-      var aCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage, Math.min(1, iv.adherence + 0.05), iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
+      var aCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage, Math.min(1, iv.adherence + 0.05), iv.calls * iv.aht, obE * ivSec, ivSec, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
       factors.push(testDelta('Low adherence (+5pp adherence)', iv.calls, iv.aht, aCap.effectiveInboundAgents));
     }
     var allocObE = cap.allocatedOutboundErlangs != null ? cap.allocatedOutboundErlangs : obE;
@@ -1899,6 +1920,13 @@
       factors.push({ name: 'Occupancy limitation', gain: 0, fixed: false });
     }
     factors.sort(function (x, y) { return y.gain - x.gain; });
+    // Below required: name understaffing first when it is within 1 point of the best lever
+    for (var f = 1; f < factors.length; f++) {
+      if (factors[f].name.indexOf('Insufficient staffing') === 0 && factors[0].gain - factors[f].gain <= onePoint + 1e-12) {
+        factors.unshift(factors.splice(f, 1)[0]);
+        break;
+      }
+    }
     var primary = factors.length > 0 ? factors[0].name.split(' (')[0] : 'Insufficient staffing';
     return { primary: primary, factors: factors };
   }
@@ -2466,7 +2494,7 @@
     var fifo = []; // waiting inbound calls
     var pendingOutbounds = []; // queued outbound work (never silently dropped)
     var eventLog = [];
-    var maxLogEvents = simOpts.maxLogEvents || 6000;
+    var maxLogEvents = simOpts.maxLogEvents || 500000; // a whole replayed day
     var trackCalls = recordCalls != null ? Boolean(recordCalls) : Boolean(recordLog && maxLogEvents > 100 && simOpts.recordCallLog !== false);
     var inCallLog = trackCalls ? {} : null;
     var obCallLog = trackCalls ? {} : null;
@@ -3516,6 +3544,11 @@
           answered: sAns / list.length,
           blocked: sBlk / list.length,
           abandoned: sAbn / list.length,
+          answeredInT: sAnsT / list.length,
+          shortAbandons: sSh / list.length,
+          abandonedAfterT: sAf / list.length,
+          // Agent time on the floor for inbound, in agents (outbound handling taken out)
+          effectiveInboundAgents: Math.max(0, sEff - sOutH) / list.length / ivSec,
           sl: avgSL.sl,
           answerPct: avgSL.answerPct,
           blockPct: sOff > 0 ? sBlk / sOff : null,
@@ -5666,6 +5699,9 @@
             realizedOccupancy: lerpF(mLo.realizedOccupancy, mHi.realizedOccupancy)
           });
         }
+        // Erlang C at or above capacity has no steady state: no Answer % is reported and the interval cannot be met
+        var overloaded = String(daySettings.model).toUpperCase() === 'ERLANG_C' && calls > 0 && evalAgents <= calls * aht / ivSec + 1e-12;
+        if (overloaded) metrics = Object.assign({}, metrics, { answerPct: null, asa: null });
         // Re-scale counts from probabilities
         var pAns = metrics.pAnswer || 0;
         var pAbn = metrics.pAbandon || 0;
@@ -5674,7 +5710,7 @@
         var ivAnsT = calls * (metrics.pAnsInT || 0);
         var ivShort = calls * (metrics.pShortAbn || 0);
         var ivAbnAfter = calls * (metrics.pAbnAfterT || 0);
-        var tMet = calls > 0 ? K.meetsTarget(metrics, daySettings) : (reqEffIn == null || evalAgents >= reqEffIn - 1e-6);
+        var tMet = overloaded ? false : calls > 0 ? K.meetsTarget(metrics, daySettings) : (reqEffIn == null || evalAgents >= reqEffIn - 1e-6);
         if (!tMet && (calls > 0 || (reqEffIn && reqEffIn > 0))) missedIvs++;
 
         var gapEff = reqEffIn != null ? (cap.effectiveInboundAgents - reqEffIn) : null;
@@ -5728,6 +5764,7 @@
           gapEff: gapEff,
           capacity: cap,
           metrics: metrics,
+          overloaded: overloaded,
           targetMet: tMet
         };
         if (!tMet && calls > 0) ivRecord.diagnosis = K.diagnoseMiss(ivRecord, daySettings);
@@ -5735,7 +5772,9 @@
       }
 
       var daySLObj = K.computeServiceLevel(daySettings.slDef, totOffered, totAnswered, totAnsweredInT, totShortAbn, totAbnAfterT);
-      var dayASA = totAnswered > 0 ? totWaitNum / totAnswered : null;
+      var dayOverloaded = intervalsOut.some(function (x) { return x.overloaded; });
+      if (dayOverloaded) daySLObj.answerPct = null;
+      var dayASA = totAnswered > 0 && !dayOverloaded ? totWaitNum / totAnswered : null;
       var dayMet = !dayHcAmbiguous && (totOffered > 0 ? K.meetsTarget({ sl: daySLObj.sl, answerPct: daySLObj.answerPct, asa: dayASA }, daySettings) : true);
       var ivMetCount = 0, ivActiveCount = 0, callsMetCount = 0;
       for (var ii = 0; ii < intervalsOut.length; ii++) {
@@ -5824,6 +5863,7 @@
         intervalAchPct: ivActiveCount > 0 ? ivMetCount / ivActiveCount : null,
         callWeightedAchPct: totOffered > 0 ? callsMetCount / totOffered : null,
         targetMet: dayMet,
+        overloaded: dayOverloaded,
         intervals: intervalsOut,
         // Interval-level HC has no per-agent shifts: leave empty so the DES builds agents from the same interval staffing
         agents: rDay && !intervalStaffed ? agentsOnDay(rDay, effDay.openSec, effDay.closeSec) : []
@@ -6248,12 +6288,14 @@
       for (var i = 0; i < headers.length; i++) {
         if (used[i]) continue;
         var nh = normalizeHeader(headers[i]);
+        if (f.key === 'maxPatience' && /avg|average|mean/.test(nh)) continue;
         if (f.aliases.indexOf(nh) >= 0) { match = i; break; }
       }
       if (match < 0) {
         for (var j = 0; j < headers.length; j++) {
           if (used[j]) continue;
           var nh2 = normalizeHeader(headers[j]);
+          if (f.key === 'maxPatience' && /avg|average|mean/.test(nh2)) continue;
           for (var a = 0; a < f.aliases.length; a++) {
             if (nh2.indexOf(f.aliases[a]) >= 0) { match = j; break; }
           }
