@@ -1669,8 +1669,10 @@
     };
   }
 
-  /* Occupancy & Capacity Model (strictly separates all measures, zero double counting) */
-  function computeCapacity(scheduledHC, breakAgents, shrinkage, adherence, inboundHandleSec, outboundHandleSec, intervalSec, absenteeism) {
+  /* Occupancy & Capacity Model (strictly separates all measures, zero double counting).
+   * IB-First Priority Allocation: when capacity is short, allocate maximum effective
+   * capacity to Inbound (up to max(inboundErlangs, reqEffInbound)) before Outbound. */
+  function computeCapacity(scheduledHC, breakAgents, shrinkage, adherence, inboundHandleSec, outboundHandleSec, intervalSec, absenteeism, reqEffInbound) {
     var iv = intervalSec > 0 ? intervalSec : 1800;
     var sched = Math.max(0, Number(scheduledHC) || 0);
     var brk = Math.max(0, Math.min(sched, Number(breakAgents) || 0));
@@ -1693,15 +1695,24 @@
     // Adherence is separate multiplier on available agents
     var effectiveAgents = availableAgents * adh;
     var effectiveAgentTime = effectiveAgents * iv;
-    // Outbound reserve reduces capacity available for inbound calls
+    // IB-First priority allocation: protect IB requirement/demand before granting OB capacity
+    var inboundErlangs = inSec / iv;
     var outboundErlangs = obSec / iv;
-    var effectiveInboundAgents = Math.max(0, effectiveAgents - outboundErlangs);
+    var hasReqIn = reqEffInbound != null && isFinite(Number(reqEffInbound));
+    var ibProtect = hasReqIn
+      ? Math.max(inboundErlangs, Math.max(0, Number(reqEffInbound)))
+      : inboundErlangs;
+    var allocatedOutboundErlangs = Math.max(0, Math.min(outboundErlangs, effectiveAgents - ibProtect));
+    var allocatedOutboundHandleTime = allocatedOutboundErlangs * iv;
+    var unallocatedOutboundErlangs = Math.max(0, outboundErlangs - allocatedOutboundErlangs);
+    var unallocatedOutboundHandleTime = unallocatedOutboundErlangs * iv;
+    var effectiveInboundAgents = Math.max(0, effectiveAgents - allocatedOutboundErlangs);
     var effectiveInboundAgentTime = effectiveInboundAgents * iv;
 
-    // Documented denominators:
+    // Documented denominators (uses allocated OB after IB-first priority):
     var inboundOccupancy = effectiveAgentTime > 0 ? (inSec / effectiveAgentTime) : null;
-    var outboundOccupancy = effectiveAgentTime > 0 ? (obSec / effectiveAgentTime) : null;
-    var totalOccupancy = effectiveAgentTime > 0 ? ((inSec + obSec) / effectiveAgentTime) : null;
+    var outboundOccupancy = effectiveAgentTime > 0 ? (allocatedOutboundHandleTime / effectiveAgentTime) : null;
+    var totalOccupancy = effectiveAgentTime > 0 ? ((inSec + allocatedOutboundHandleTime) / effectiveAgentTime) : null;
     var inboundPoolOccupancy = effectiveInboundAgentTime > 0 ? (inSec / effectiveInboundAgentTime) : null;
 
     return {
@@ -1714,6 +1725,10 @@
       availableAgents: availableAgents,
       effectiveAgents: effectiveAgents,
       outboundErlangs: outboundErlangs,
+      allocatedOutboundErlangs: allocatedOutboundErlangs,
+      unallocatedOutboundErlangs: unallocatedOutboundErlangs,
+      obPriorityDeferred: unallocatedOutboundErlangs > 1e-6,
+      capacityAllocationMode: 'IB_FIRST',
       effectiveInboundAgents: effectiveInboundAgents,
       scheduledAgentTime: scheduledAgentTime,
       breakAgentTime: breakAgentTime,
@@ -1722,6 +1737,8 @@
       effectiveInboundAgentTime: effectiveInboundAgentTime,
       inboundHandleTime: inSec,
       outboundHandleTime: obSec,
+      allocatedOutboundHandleTime: allocatedOutboundHandleTime,
+      unallocatedOutboundHandleTime: unallocatedOutboundHandleTime,
       inboundOccupancy: inboundOccupancy,
       outboundOccupancy: outboundOccupancy,
       totalOccupancy: totalOccupancy,
@@ -1867,14 +1884,15 @@
       factors.push(testDelta('High offered load (-10% volume)', iv.calls * 0.9, iv.aht, effIn));
     }
     if (iv.shrinkage >= 0.05) {
-      var sCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage - 0.05, iv.adherence, iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0);
+      var sCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage - 0.05, iv.adherence, iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
       factors.push(testDelta('High shrinkage (-5pp shrinkage)', iv.calls, iv.aht, sCap.effectiveInboundAgents));
     }
     if (iv.adherence <= 0.95) {
-      var aCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage, Math.min(1, iv.adherence + 0.05), iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0);
+      var aCap = computeCapacity(cap.scheduledHC, cap.breakAgents, iv.shrinkage, Math.min(1, iv.adherence + 0.05), iv.calls * iv.aht, obE * 1800, 1800, iv.absenteeism || 0, iv.calls > 0 ? iv.reqEffInbound : 0);
       factors.push(testDelta('Low adherence (+5pp adherence)', iv.calls, iv.aht, aCap.effectiveInboundAgents));
     }
-    if (obE > 0.05) {
+    var allocObE = cap.allocatedOutboundErlangs != null ? cap.allocatedOutboundErlangs : obE;
+    if (allocObE > 0.05) {
       factors.push(testDelta('Excessive outbound reservation (OB=0)', iv.calls, iv.aht, cap.effectiveAgents));
     }
     if (settings.occCapEnabled && iv.bindingConstraint === 'Occupancy') {
@@ -4780,7 +4798,7 @@
         : '';
 
       var totOffered = 0, totAnswered = 0, totAnsweredInT = 0, totAbandoned = 0, totShortAbn = 0, totAbnAfterT = 0;
-      var totWaitNum = 0, totInHandle = 0, totOutHandle = 0, totEffTime = 0, totAvailTime = 0, totSchedTime = 0;
+      var totWaitNum = 0, totInHandle = 0, totOutHandle = 0, totAllocOutHandle = 0, totUnallocOutHandle = 0, totEffTime = 0, totAvailTime = 0, totSchedTime = 0;
       var totOutbound = 0, reqPeak = 0, schedPeak = 0, availPeak = 0, missedIvs = 0, gapIvSum = 0;
       var intervalsOut = [];
 
@@ -4825,7 +4843,7 @@
           schedHC = Number(iv.hc);
         }
 
-        var cap = K.computeCapacity(schedHC, brkAgents, shr, adh, inSec, obSec, ivSec, abs);
+        var cap = K.computeCapacity(schedHC, brkAgents, shr, adh, inSec, obSec, ivSec, abs, calls > 0 ? reqEffIn : 0);
         var reqSchedObj = reqEffIn != null
           ? K.requiredScheduledFromEffective(reqEffIn, obE, brkAgents, shr, adh, abs)
           : { status: 'INFEASIBLE', reqScheduled: null, reqEffective: null };
@@ -4897,6 +4915,8 @@
         totOutbound += obVol;
         if (metrics.asa != null && ivAns > 0) totWaitNum += metrics.asa * ivAns;
         totInHandle += inSec; totOutHandle += obSec;
+        totAllocOutHandle += cap.allocatedOutboundHandleTime;
+        totUnallocOutHandle += cap.unallocatedOutboundHandleTime;
         totEffTime += cap.effectiveAgentTime; totAvailTime += cap.availableAgentTime; totSchedTime += cap.scheduledAgentTime;
 
         var ivRecord = {
@@ -4908,6 +4928,9 @@
           outboundVolume: obVol,
           outboundAHT: obAht,
           outboundErlangs: obE,
+          allocatedOutboundErlangs: cap.allocatedOutboundErlangs,
+          unallocatedOutboundErlangs: cap.unallocatedOutboundErlangs,
+          obPriorityDeferred: cap.obPriorityDeferred,
           maxPatience: maxPat,
           avgPatience: avgPat,
           shrinkage: shr,
@@ -5004,6 +5027,8 @@
         erlangs: totInHandle / (effIntervals.length * ivSec || 1),
         workloadHours: totInHandle / 3600,
         outboundHours: totOutHandle / 3600,
+        allocatedOutboundHours: totAllocOutHandle / 3600,
+        unallocatedOutboundHours: totUnallocOutHandle / 3600,
         answered: totAnswered,
         abandoned: totAbandoned,
         sl: daySLObj.sl,
@@ -5011,8 +5036,8 @@
         abandonPct: totOffered > 0 ? totAbandoned / totOffered : null,
         asa: dayASA,
         inboundOccupancy: totEffTime > 0 ? totInHandle / totEffTime : null,
-        outboundOccupancy: totEffTime > 0 ? totOutHandle / totEffTime : null,
-        totalOccupancy: totEffTime > 0 ? (totInHandle + totOutHandle) / totEffTime : null,
+        outboundOccupancy: totEffTime > 0 ? totAllocOutHandle / totEffTime : null,
+        totalOccupancy: totEffTime > 0 ? (totInHandle + totAllocOutHandle) / totEffTime : null,
         reqPeak: reqPeak,
         schedPeak: schedPeak,
         availPeak: availPeak,
@@ -5122,7 +5147,8 @@
     var seedS2 = D.hashSeed(seedBase, 202, 2);
     var seedS3 = D.hashSeed(seedBase, 303, 999); // independent fresh calls for final validation
 
-    var baseModels = evaluatePlan(dayInputs, settings, baseRoster).days;
+    var baseEvalDays = evaluatePlan(dayInputs, settings, baseRoster).days;
+    var baseModels = buildRosterDayModels(dayInputs, settings, baseEvalDays);
 
     // Generate candidates + deduplicate by canonical signature
     var seen = {};
@@ -5234,11 +5260,11 @@
     };
   }
 
-  /* Single canonical entry point shared by the UI screen and automated validation */
-  function buildPlan(dayInputs, settings) {
+  /* Build day model descriptors carrying uploaded HC and Daily Planner overrides
+   * consistently into generateWeeklyRoster for both Baseline and Best-of-N candidates. */
+  function buildRosterDayModels(dayInputs, settings, evalDays) {
     var hcMode = settings.hcMode === 'INTERVAL' ? 'INTERVAL' : 'DAILY_POOL';
-    var pre = evaluatePlan(dayInputs, settings, null);
-    var dayModels = pre.days.map(function (d, i) {
+    return evalDays.map(function (d, i) {
       var inp = dayInputs[i] || {};
       var dov = inp.override || {};
       var hcSeen = {}, distinctHC = [];
@@ -5275,6 +5301,12 @@
         offOverride: dov.offCount != null ? dov.offCount : null
       };
     });
+  }
+
+  /* Single canonical entry point shared by the UI screen and automated validation */
+  function buildPlan(dayInputs, settings) {
+    var pre = evaluatePlan(dayInputs, settings, null);
+    var dayModels = buildRosterDayModels(dayInputs, settings, pre.days);
     var roster = generateWeeklyRoster(dayModels, settings, { seed: 0 });
     var evalRes = evaluatePlan(dayInputs, settings, roster);
     return {
@@ -6289,7 +6321,8 @@
       drainSec: 3600,
       stochasticOffPhone: false,
       bestOfNCount: 10,
-      bestOfNTopK: 3
+      bestOfNTopK: 3,
+      autoBestOfN: false
     };
   }
 
@@ -6698,64 +6731,91 @@
       renderActiveView();
       return;
     }
-    var targetDays = isScenario ? buildScenarioEval().days : STATE.evalRes.days;
-    var targetSettings = isScenario ? buildScenarioSettings() : STATE.settings;
-    // Strip circular/large fields for clean worker structured clone
-    var daysPayload = targetDays.map(function (d) {
-      return {
-        date: d.date, openSec: d.openSec, closeSec: d.closeSec,
-        agents: d.agents,
-        intervals: d.intervals.map(function (iv) {
-          return {
-            startSec: iv.startSec, calls: iv.calls, aht: iv.aht,
-            maxPatience: iv.maxPatience, avgPatience: iv.avgPatience,
-            outboundVolume: iv.outboundVolume, outboundAHT: iv.outboundAHT,
-            shrinkage: iv.shrinkage, absenteeism: iv.absenteeism, adherence: iv.adherence,
-            scheduledHC: iv.scheduledHC
-          };
-        })
+    function executeSim(bnSuffix) {
+      var targetDays = isScenario ? buildScenarioEval().days : STATE.evalRes.days;
+      var targetSettings = isScenario ? buildScenarioSettings() : STATE.settings;
+      // Strip circular/large fields for clean worker structured clone
+      var daysPayload = targetDays.map(function (d) {
+        return {
+          date: d.date, openSec: d.openSec, closeSec: d.closeSec,
+          agents: d.agents,
+          intervals: d.intervals.map(function (iv) {
+            return {
+              startSec: iv.startSec, calls: iv.calls, aht: iv.aht,
+              maxPatience: iv.maxPatience, avgPatience: iv.avgPatience,
+              outboundVolume: iv.outboundVolume, outboundAHT: iv.outboundAHT,
+              shrinkage: iv.shrinkage, absenteeism: iv.absenteeism, adherence: iv.adherence,
+              scheduledHC: iv.scheduledHC
+            };
+          })
+        };
+      });
+      var simOpts = {
+        replications: targetSettings.replications,
+        seed: targetSettings.seed,
+        distribution: targetSettings.distribution,
+        lognormalCV: targetSettings.lognormalCV,
+        drainSec: targetSettings.drainSec,
+        stochasticOffPhone: targetSettings.stochasticOffPhone,
+        targetMode: targetSettings.targetMode,
+        targetSL: targetSettings.targetSL,
+        targetSLSec: targetSettings.targetSLSec != null ? targetSettings.targetSLSec : 20,
+        targetASA: targetSettings.targetASA,
+        targetAnswer: targetSettings.targetAnswer,
+        occCapEnabled: Boolean(targetSettings.occCapEnabled),
+        occCap: targetSettings.occCap != null ? targetSettings.occCap : 0.85,
+        shortAbandonSec: targetSettings.shortAbandonSec,
+        slDef: targetSettings.slDef,
+        intervalSec: targetSettings.intervalSec,
+        replayDate: targetDays[STATE.selectedDayIdx] ? targetDays[STATE.selectedDayIdx].date : null
       };
-    });
-    var simOpts = {
-      replications: targetSettings.replications,
-      seed: targetSettings.seed,
-      distribution: targetSettings.distribution,
-      lognormalCV: targetSettings.lognormalCV,
-      drainSec: targetSettings.drainSec,
-      stochasticOffPhone: targetSettings.stochasticOffPhone,
-      targetMode: targetSettings.targetMode,
-      targetSL: targetSettings.targetSL,
-      targetSLSec: targetSettings.targetSLSec != null ? targetSettings.targetSLSec : 20,
-      targetASA: targetSettings.targetASA,
-      targetAnswer: targetSettings.targetAnswer,
-      occCapEnabled: Boolean(targetSettings.occCapEnabled),
-      occCap: targetSettings.occCap != null ? targetSettings.occCap : 0.85,
-      shortAbandonSec: targetSettings.shortAbandonSec,
-      slDef: targetSettings.slDef,
-      intervalSec: targetSettings.intervalSec,
-      replayDate: targetDays[STATE.selectedDayIdx] ? targetDays[STATE.selectedDayIdx].date : null
-    };
-    runJob('SIM', { days: daysPayload, opts: simOpts }, function (res) {
-      if (isScenario) {
-        STATE.scenarioSimRes = res;
-        showNotice(res.integrityError ? 'Scenario simulation INTEGRITY ERROR: realized occupancy exceeded 100%.' : ('Scenario simulation complete (' + res.replications + ' reps, mean SL ' + fmtPct(res.overall.sl.mean) + ').'), res.integrityError ? 'err' : 'ok');
-      } else {
-        STATE.simRes = res;
-        STATE.simOutdated = false;
-        STATE.resultsOutdated = false;
-        STATE.outdatedReason = '';
-        STATE.replay.idx = 0;
-        stopReplayTimer();
-        updateChrome();
-        showNotice(
-          res.integrityError
-            ? ('INTEGRITY ERROR: Simulation realized occupancy exceeded 100% (' + fmtPct(res.overall.rawTotalOccupancy && res.overall.rawTotalOccupancy.mean, 2) + '). Exports blocked.')
-            : ('Simulation complete: ' + res.replications + ' reps · Mean SL ' + fmtPct(res.overall.sl.mean) + ' · Reliability ' + fmtPct(res.overall.hitRate) + '.'),
-          res.integrityError ? 'err' : 'ok'
-        );
-      }
-      renderActiveView();
-    });
+      runJob('SIM', { days: daysPayload, opts: simOpts }, function (res) {
+        if (isScenario) {
+          STATE.scenarioSimRes = res;
+          showNotice(res.integrityError ? 'Scenario simulation INTEGRITY ERROR: realized occupancy exceeded 100%.' : ('Scenario simulation complete (' + res.replications + ' reps, mean SL ' + fmtPct(res.overall.sl.mean) + ').'), res.integrityError ? 'err' : 'ok');
+          switchView('results');
+        } else {
+          STATE.simRes = res;
+          STATE.simOutdated = false;
+          STATE.resultsOutdated = false;
+          STATE.outdatedReason = '';
+          STATE.replay.idx = 0;
+          stopReplayTimer();
+          showNotice(
+            res.integrityError
+              ? ('INTEGRITY ERROR: Simulation realized occupancy exceeded 100% (' + fmtPct(res.overall.rawTotalOccupancy && res.overall.rawTotalOccupancy.mean, 2) + '). Exports blocked.')
+              : ('Simulation complete: ' + res.replications + ' reps · Mean SL ' + fmtPct(res.overall.sl.mean) + ' · Reliability ' + fmtPct(res.overall.hitRate) + (bnSuffix || '') + '.'),
+            res.integrityError ? 'err' : 'ok'
+          );
+          switchView('results');
+          if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+        }
+      });
+    }
+
+    if (!isScenario && STATE.settings.autoBestOfN && STATE.roster && !STATE.roster.hcBlocked) {
+      var bnOpts = {
+        nCandidates: STATE.settings.bestOfNCount || 10,
+        topK: STATE.settings.bestOfNTopK || 3,
+        seed: STATE.settings.seed
+      };
+      runJob('BEST_OF_N', { dayInputs: STATE.dayInputs, settings: STATE.settings, baseRoster: STATE.roster, opts: bnOpts }, function (bnRes) {
+        STATE.bestOfN = bnRes;
+        var s3 = bnRes && bnRes.stage3;
+        var appliedWinner = Boolean(s3 && !s3.sameAsBaseline && !s3.baselineBetter && !s3.withinNoise);
+        if (appliedWinner) {
+          STATE.roster = JSON.parse(JSON.stringify(s3.winner.cand.roster));
+          recomputePlan(false, false);
+        }
+        var suffix = appliedWinner
+          ? (' · Best-of-N applied ' + s3.winner.cand.id + ' (' + bnRes.uniqueCount + ' unique)')
+          : (' · Best-of-N kept Baseline (' + (bnRes ? bnRes.uniqueCount : 0) + ' unique' + (s3 && s3.withinNoise ? ', within noise' : '') + ')');
+        executeSim(suffix);
+      });
+      return;
+    }
+
+    executeSim('');
   }
 
   function runBestOfNAsync() {
@@ -7188,8 +7248,8 @@
             STATE.tablePages = {};
             recomputePlan(true, 'New CSV data imported');
             var warnSuffix = rep.warnings && rep.warnings.length > 0 ? (' Warning: ' + rep.warnings[0]) : '';
-            showNotice('Accepted ' + rep.rowCount + ' rows across ' + rep.dayInputs.length + ' day(s).' + warnSuffix + ' Re-run Results to refresh simulation.', 'warn');
-            switchView('results');
+            showNotice('Accepted ' + rep.rowCount + ' rows across ' + rep.dayInputs.length + ' day(s).' + warnSuffix + ' Review Settings, then click Run Simulation.', 'warn');
+            switchView('settings');
           } }, ['Accept & Build Plan'])
         ])
       ]),
@@ -7441,6 +7501,18 @@
         numField('Queue drain time (s)', 'drainSec', null, 60, 'After close before stopping.', 0, 14400),
         numField('Best-of-N candidates', 'bestOfNCount', null, 1, 'Deduplicated before evaluation (up to 500).', 2, 500),
         numField('Best-of-N Stage-2 Top K', 'bestOfNTopK', null, 1, 'Plus baseline.', 2, 5)
+      ]),
+      el('div', { class: 'row', style: 'margin-top:8px' }, [
+        el('label', { class: 'check-row' }, [
+          el('input', { type: 'checkbox', checked: !!s.autoBestOfN, onchange: function (e) {
+            s.autoBestOfN = e.target.checked;
+            showNotice(s.autoBestOfN
+              ? 'Auto Best-of-N enabled: Run Simulation will optimize the schedule first and apply the winner only if it beats Baseline outside noise.'
+              : 'Auto Best-of-N disabled: Run Simulation will evaluate your current schedule directly.', 'ok');
+          } }),
+          'Auto-run Best-of-N with Run Simulation'
+        ]),
+        el('span', { class: 'field-hint', text: 'Runs 3-stage CRN optimizer before simulation; applies winner only if it beats Baseline outside noise (slower).' })
       ])
     ]));
   }
@@ -7928,12 +8000,17 @@
       var obAhtVal = obHasData ? (d.outboundAHT != null ? d.outboundAHT : (d.outboundHours * 3600 / d.outboundVolume)) : 0;
       var obHandledShow = (sm && !STATE.simOutdated && obHasData) ? sm.outboundCalls : null;
       var obUnfin = (sm && !STATE.simOutdated && sm.outboundUnfinished != null) ? sm.outboundUnfinished : 0;
+      var obDefHrs = d.unallocatedOutboundHours || 0;
       var obHandledTitle = obHandledShow != null
         ? ('Simulated mean OB handled' + (obUnfin > 0.05 ? ' · ' + obUnfin.toFixed(1) + ' unfinished at end of drain' : ''))
-        : (obHasData ? 'Run simulation to view simulated OB handled count.' : 'No outbound volume with AHT uploaded for this day.');
+        : (obHasData
+          ? ('Run simulation to view simulated OB handled count.' + (obDefHrs > 0.01 ? ' Analytical IB-first priority deferred ' + obDefHrs.toFixed(1) + 'h OB.' : ''))
+          : 'No outbound volume with AHT uploaded for this day.');
+      var dailyGap = d.hcBlocked ? null : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
+      var gapCls = d.hcBlocked ? 'muted' : (dailyGap > 0 ? 'txt-met' : (dailyGap < 0 ? 'txt-miss' : 'muted'));
       dExportRows.push([
         d.date, d.offered, Number(d.aht.toFixed(1)), Number(d.workloadHours.toFixed(2)),
-        d.dailyReqHC, d.dailySchedHC, Number(d.availPeak.toFixed(2)),
+        d.dailyReqHC, d.dailySchedHC, dailyGap != null ? dailyGap : '', Number(d.availPeak.toFixed(2)),
         slShow != null ? Number((slShow * 100).toFixed(2)) : '',
         asaShow != null ? Number(asaShow.toFixed(2)) : '',
         ansShow != null ? Number((ansShow * 100).toFixed(2)) : '',
@@ -7948,8 +8025,9 @@
         el('td', { class: 'num right', text: fmtNum(d.offered, 0) }),
         el('td', { class: 'num right', text: fmtSec(d.aht, 0) }),
         el('td', { class: 'num right', text: d.workloadHours.toFixed(1) + 'h' }),
-        el('td', { class: 'num right', text: d.dailyReqHC }),
+        el('td', { class: 'num right', text: d.dailyReqHC, title: 'Daily required scheduled HC (includes IB + OB workload).' }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : d.dailySchedHC }),
+        el('td', { class: 'num right ' + gapCls, text: d.hcBlocked ? 'BLOCKED' : fmtSigned(dailyGap, 0), title: 'Gap = Scheduled − Required (negative = shortage).' }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : d.availPeak.toFixed(1) }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtPct(slShow) }),
         el('td', { class: 'num right', text: d.hcBlocked ? 'BLOCKED' : fmtSec(asaShow) }),
@@ -7967,13 +8045,14 @@
     root.appendChild(el('div', { class: 'panel' + (STATE.resultsOutdated ? ' panel-stale' : '') }, [
       el('div', { class: 'panel-head' }, [
         el('h2', { class: 'panel-title', text: 'Daily Results Table' + (STATE.resultsOutdated ? ' · OUT OF DATE' : '') }),
-        el('span', { class: 'muted', text: 'Showing ' + (useSim ? 'simulated means' : 'analytical values') + ' · OB workload is deducted from effective agent capacity' })
+        el('span', { class: 'muted', text: 'Showing ' + (useSim ? 'simulated means' : 'analytical values') + ' · IB-first priority: max capacity allocated to IB, then OB' })
       ]),
       buildPagedTable({
         id: 'daily-results',
         headers: [
           { label: 'Date', cls: '' }, { label: 'Volume', cls: 'right' }, { label: 'AHT', cls: 'right' },
           { label: 'Workload', cls: 'right' }, { label: 'Required', cls: 'right' }, { label: 'Scheduled', cls: 'right' },
+          { label: 'Gap', cls: 'right' },
           { label: 'Avail Peak', cls: 'right' }, { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
           { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
           { label: 'Achievement', cls: 'right' }, { label: 'Primary Driver', cls: '' },
@@ -9321,13 +9400,14 @@
    * ========================================================================= */
   function exportResultsCSV(days) {
     if (STATE.evalRes && STATE.evalRes.hcBlocked) { showNotice('Export blocked: resolve DAILY_POOL HC ambiguity first.', 'err'); return; }
-    var headers = ['Date', 'Offered', 'AHT_s', 'Workload_h', 'Req_Daily_HC', 'Sched_Daily_HC', 'Avail_Peak', 'SL_Def', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'Outbound_Vol', 'Outbound_AHT_s', 'Outbound_Workload_h', 'Outbound_Handled'];
+    var headers = ['Date', 'Offered', 'AHT_s', 'Workload_h', 'Req_Daily_HC', 'Sched_Daily_HC', 'Gap_Daily_HC', 'Avail_Peak', 'SL_Def', 'SL', 'ASA_s', 'Answer_Pct', 'Abandon_Pct', 'Inbound_Occ', 'Total_Occ', 'Daily_Met', 'Interval_Ach_Pct', 'Call_Weighted_Ach_Pct', 'Outbound_Vol', 'Outbound_AHT_s', 'Outbound_Workload_h', 'Outbound_Handled'];
     var sim = STATE.simRes && !STATE.simOutdated ? STATE.simRes : null;
     var rows = days.map(function (d, idx) {
       var sm = sim && sim.daySummaries && sim.daySummaries[idx] ? sim.daySummaries[idx] : null;
       var obAht = d.outboundAHT != null ? d.outboundAHT : (d.outboundVolume > 0 ? d.outboundHours * 3600 / d.outboundVolume : 0);
       var obHandled = (sm && d.outboundVolume > 0 && d.outboundHours > 0) ? sm.outboundCalls.toFixed(1) : '';
-      return [d.date, d.offered, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, d.availPeak.toFixed(2), STATE.settings.slDef, d.sl != null ? d.sl.toFixed(4) : '', d.asa != null ? d.asa.toFixed(2) : '', d.answerPct != null ? d.answerPct.toFixed(4) : '', d.abandonPct != null ? d.abandonPct.toFixed(4) : '', d.inboundOccupancy != null ? d.inboundOccupancy.toFixed(4) : '', d.totalOccupancy != null ? d.totalOccupancy.toFixed(4) : '', d.targetMet ? 'MET' : 'MISS', d.intervalAchPct != null ? d.intervalAchPct.toFixed(4) : '', d.callWeightedAchPct != null ? d.callWeightedAchPct.toFixed(4) : '', d.outboundVolume, obAht.toFixed(1), (d.outboundHours || 0).toFixed(2), obHandled];
+      var dailyGap = d.hcBlocked ? '' : (d.gapDaily != null ? d.gapDaily : (d.dailySchedHC - d.dailyReqHC));
+      return [d.date, d.offered, d.aht.toFixed(1), d.workloadHours.toFixed(2), d.dailyReqHC, d.dailySchedHC, dailyGap, d.availPeak.toFixed(2), STATE.settings.slDef, d.sl != null ? d.sl.toFixed(4) : '', d.asa != null ? d.asa.toFixed(2) : '', d.answerPct != null ? d.answerPct.toFixed(4) : '', d.abandonPct != null ? d.abandonPct.toFixed(4) : '', d.inboundOccupancy != null ? d.inboundOccupancy.toFixed(4) : '', d.totalOccupancy != null ? d.totalOccupancy.toFixed(4) : '', d.targetMet ? 'MET' : 'MISS', d.intervalAchPct != null ? d.intervalAchPct.toFixed(4) : '', d.callWeightedAchPct != null ? d.callWeightedAchPct.toFixed(4) : '', d.outboundVolume, obAht.toFixed(1), (d.outboundHours || 0).toFixed(2), obHandled];
     });
     downloadText('queuelab-results.csv', DT.toCsv(headers, rows), 'text/csv;charset=utf-8');
   }
@@ -10285,6 +10365,53 @@
       shEvalOv.days[0].shrinkHC > shEvalUp.days[0].shrinkHC &&
       near(shEvalNo.days[0].shrinkage, 0.12, 1e-9);
     push('AUDIT 20', 'Shrinkage uses Daily Planner > Uploaded CSV (incl. 24h padded) > Settings fallback', 'csv=3%, planner=8%, fallback=12%', 'csv=' + f(shEvalUp.days[0].shrinkage * 100, 1) + '%, ov=' + f(shEvalOv.days[0].shrinkage * 100, 1) + '%, fallback=' + f(shEvalNo.days[0].shrinkage * 100, 1) + '%', '1e-9', sh20Ok);
+
+    // AUDIT 21: IB-first priority allocation in shortages (analytical + DES)
+    var p21Part = K.computeCapacity(14, 0, 0, 1, 60 * 300, 24 * 300, 1800, 0, 13); // E=14, IB_req=13, OB=4 -> IB=13, OB=1, def=3
+    var p21Sev = K.computeCapacity(10, 0, 0, 1, 60 * 300, 24 * 300, 1800, 0, 13);  // E=10, IB_req=13, OB=4 -> IB=10, OB=0, def=4
+    var p21Sur = K.computeCapacity(20, 0, 0, 1, 60 * 300, 24 * 300, 1800, 0, 13);  // E=20, IB_req=13, OB=4 -> IB=16, OB=4, def=0
+    var p21Zero = K.computeCapacity(5, 0, 0, 1, 0, 18 * 300, 1800, 0, 0);          // E=5, IB=0, OB=3 -> IB=2, OB=3, def=0
+    var p21Day = { date: '2026-10-05', openSec: 0, closeSec: 1800, intervals: [{ startSec: 0, label: '09:00', calls: 60, aht: 300, maxPatience: 120, avgPatience: 60, outboundVolume: 24, outboundAHT: 300, hc: 10 }] };
+    var p21Set = Object.assign({}, accSet, { model: 'ERLANG_AMAX', hcMode: 'INTERVAL', shrinkage: 0, absenteeism: 0, adherence: 1, productiveHours: 0.5, breaks: [], weeklyOffDays: 0 });
+    var p21Plan = SC.buildPlan([p21Day], p21Set);
+    var p21Iv = p21Plan.evalRes.days[0].intervals[0];
+    var p21Des = D.simulateDay(p21Plan.evalRes.days[0], Object.assign({}, p21Set, { drainSec: 0 }), D.generateArrivalStream(p21Day.intervals, 42, 0, 1800, p21Set), D.generateOutboundStream(p21Day.intervals, 42, 1800, 1800), false, true);
+    var p21ObStartedWithQ = 0;
+    var p21Logs = p21Des.callLog || [];
+    var p21InWait = p21Logs.filter(function (c) { return c.type === 'Inbound'; });
+    p21Logs.forEach(function (ob) {
+      if (ob.type !== 'Outbound' || ob.answerSec == null) return;
+      var tStart = ob.answerSec;
+      var anyWaiting = p21InWait.some(function (ib) {
+        if (ib.arrivalSec >= tStart - 1e-9) return false;
+        var exitT = ib.answerSec != null ? ib.answerSec : (ib.endSec != null ? ib.endSec : Infinity);
+        return exitT > tStart + 1e-9;
+      });
+      if (anyWaiting) p21ObStartedWithQ++;
+    });
+    var p21Ok = near(p21Part.effectiveInboundAgents, 13, 1e-9) && near(p21Part.allocatedOutboundErlangs, 1, 1e-9) && near(p21Part.unallocatedOutboundErlangs, 3, 1e-9) &&
+      near(p21Sev.effectiveInboundAgents, 10, 1e-9) && near(p21Sev.allocatedOutboundErlangs, 0, 1e-9) && near(p21Sev.unallocatedOutboundErlangs, 4, 1e-9) &&
+      near(p21Sev.outboundOccupancy, 0, 1e-9) && near(p21Sev.totalOccupancy, 1, 1e-9) &&
+      near(p21Sur.effectiveInboundAgents, 16, 1e-9) && near(p21Sur.allocatedOutboundErlangs, 4, 1e-9) &&
+      near(p21Zero.effectiveInboundAgents, 2, 1e-9) && near(p21Zero.allocatedOutboundErlangs, 3, 1e-9) &&
+      near(p21Iv.effectiveInboundAgents, 10, 1e-9) && p21Iv.obPriorityDeferred === true &&
+      p21ObStartedWithQ === 0;
+    push('AUDIT 21', 'IB-first priority allocates max capacity to IB before OB in shortages (analytical + DES)', 'part=13/1, sev=10/0, desViol=0', 'part=' + f(p21Part.effectiveInboundAgents, 0) + '/' + f(p21Part.allocatedOutboundErlangs, 0) + ', sev=' + f(p21Sev.effectiveInboundAgents, 0) + '/' + f(p21Sev.allocatedOutboundErlangs, 0) + ', desViol=' + p21ObStartedWithQ, 'exact', p21Ok);
+
+    // AUDIT 22: Best-of-N candidates strictly preserve uploaded HC, hcAssumed, and Daily Planner offCount overrides
+    var bn22Days = JSON.parse(JSON.stringify(smpIng.dayInputs));
+    bn22Days[0].override = { offCount: 5 };
+    var bn22Set = Object.assign({}, accSet, { replications: 2, weeklyOffDays: 2, businessDays: [true, true, true, true, true, true, true], productiveHours: 7.5, breaks: [{ name: 'Break 1', min: 15 }, { name: 'Lunch', min: 30 }, { name: 'Break 2', min: 15 }] });
+    var bn22Plan = SC.buildPlan(bn22Days, bn22Set);
+    var bn22Res = SC.runBestOfN(bn22Days, bn22Set, bn22Plan.roster, { nCandidates: 5, topK: 2, seed: 202601, stage1Reps: 1, stage2Reps: 1, stage3Reps: 1 });
+    var bn22AllMatch = bn22Res.stage1.every(function (x) {
+      var r = x.cand.roster;
+      return r.rosterHC === bn22Plan.roster.rosterHC &&
+        r.hcAssumed === bn22Plan.roster.hcAssumed &&
+        r.days.every(function (dd, di) { return dd.dayPoolHC === bn22Plan.roster.days[di].dayPoolHC; }) &&
+        r.days[0].offCount === 5;
+    });
+    push('AUDIT 22', 'Best-of-N preserves original HC, hcAssumed=false, and Daily Planner offCount override', 'HC=' + bn22Plan.roster.rosterHC + ', off0=5', 'allMatch=' + bn22AllMatch + ', unique=' + bn22Res.uniqueCount, 'exact', bn22AllMatch && bn22Res.uniqueCount >= 1);
 
     return out;
   }
