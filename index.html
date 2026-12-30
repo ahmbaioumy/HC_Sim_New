@@ -6495,7 +6495,7 @@
     return btn;
   }
 
-  /* Universal in-place paginated table with CSV, Excel 2003 XLS, and OOXML XLSX export buttons */
+  /* Universal in-place paginated table with CSV export button */
   function buildPagedTable(opts) {
     var id = opts.id;
     var headers = opts.headers || [];
@@ -6511,7 +6511,6 @@
     var countLabel = el('span', { class: 'muted num' });
     var exportHeadersPlain = headers.map(function (h) { return typeof h === 'string' ? h : h.label; });
     var expBase = opts.exportName || id;
-    var expSheet = opts.sheetName || id;
     var expHdrs = opts.exportHeaders || exportHeadersPlain;
     var expRows = opts.exportRows || [];
     var btnCsv = el('button', {
@@ -6526,26 +6525,9 @@
         downloadText(expBase + '.csv', DT.toCsv(h, r), 'text/csv;charset=utf-8');
       }
     }, [el('span', { text: 'CSV' })]);
-    var btnXlsx = el('button', {
-      class: 'btn-xlsx',
-      type: 'button',
-      disabled: expDisabled,
-      title: expDisabled ? expDisabledReason : 'Export all rows as OOXML Excel Workbook (.xlsx)',
-      onclick: function () {
-        if (expDisabled) { showNotice(expDisabledReason, 'err'); return; }
-        var h = typeof expHdrs === 'function' ? expHdrs() : expHdrs;
-        var r = typeof expRows === 'function' ? expRows() : expRows;
-        var bytes = DT.toXlsxBytes(expSheet, h, r);
-        downloadBytes(expBase + '.xlsx', bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      }
-    }, [excelIconSVG(), el('span', { text: 'XLSX' })]);
     var toolbar = el('div', { class: 'tbl-toolbar' }, [
       countLabel,
-      el('div', { class: 'row', style: 'gap:6px;' }, [
-        btnCsv,
-        excelBtn(expBase, expSheet, expHdrs, expRows, opts.exportLabel || 'Excel 2003 XLS', expDisabled, expDisabledReason),
-        btnXlsx
-      ])
+      el('div', { class: 'row', style: 'gap:6px;' }, [btnCsv])
     ]);
 
     var theadTr = el('tr', null, headers.map(function (h) {
@@ -8222,6 +8204,14 @@
         cd.dailySchedHC + ' = ' + cd.absHC.toFixed(1) + ' (Abs) + ' + cd.shrinkHC.toFixed(1) + ' (Shrink) + ' + cd.availHC.toFixed(1) + ' (Avail)' +
         ' · Peak sched/iv: ' + cd.schedPeak;
 
+      var simP = STATE.simRes && !STATE.simOutdated ? STATE.simRes : null;
+      var smP = simP && simP.daySummaries && simP.daySummaries[idx] ? simP.daySummaries[idx] : null;
+      var slRes = (smP && !cd.hcBlocked) ? smP.sl.mean : cd.sl;
+      var asaRes = (smP && !cd.hcBlocked) ? smP.asa.mean : cd.asa;
+      var ansRes = (smP && !cd.hcBlocked) ? smP.answerPct.mean : cd.answerPct;
+      var occRes = (smP && !cd.hcBlocked) ? smP.totalOccupancy.mean : cd.totalOccupancy;
+      var resMetricTip = smP ? 'Simulated mean (matches Results table).' : 'Analytical value (run simulation for DES means).';
+
       pExportRows.push([
         inp.date, cd.offered,
         cd.dayHC, cd.offCount, cd.dailySchedHC,
@@ -8233,7 +8223,11 @@
         bd.sl != null ? Number((bd.sl * 100).toFixed(2)) : '',
         cd.sl != null ? Number((cd.sl * 100).toFixed(2)) : '',
         cd.asa != null ? Number(cd.asa.toFixed(2)) : '',
-        cd.hcBlocked ? 'BLOCKED' : (cd.targetMet ? 'MET' : 'MISS')
+        cd.hcBlocked ? 'BLOCKED' : (cd.targetMet ? 'MET' : 'MISS'),
+        slRes != null ? Number((slRes * 100).toFixed(2)) : '',
+        asaRes != null ? Number(asaRes.toFixed(2)) : '',
+        ansRes != null ? Number((ansRes * 100).toFixed(2)) : '',
+        occRes != null ? Number((occRes * 100).toFixed(2)) : ''
       ]);
 
       var schedTd = el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : String(cd.dailySchedHC) });
@@ -8260,6 +8254,10 @@
         el('td', { class: 'right' }, [
           el('span', { class: cd.hcBlocked ? 'st-miss' : (cd.targetMet ? 'st-met' : 'st-miss'), text: cd.hcBlocked ? 'BLOCKED' : (cd.targetMet ? 'MET' : 'MISS') })
         ]),
+        el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtPct(slRes), title: resMetricTip }),
+        el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtSec(asaRes), title: resMetricTip }),
+        el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtPct(ansRes), title: resMetricTip }),
+        el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtPct(occRes), title: resMetricTip }),
         el('td', null, [
           el('button', { class: 'btn btn-sm btn-ghost', onclick: function () {
             var copyOv = Object.assign({}, ov);
@@ -8296,9 +8294,12 @@
           { label: 'Avail', cls: 'right' },
           { label: 'Adh %', cls: '' }, { label: 'SL Tgt %', cls: '' }, { label: 'Orig SL', cls: 'right' },
           { label: 'Mod SL', cls: 'right' }, { label: 'Mod ASA', cls: 'right' },
-          { label: 'Status', cls: 'right' }, { label: '', cls: '' }
+          { label: 'Status', cls: 'right' },
+          { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
+          { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
+          { label: '', cls: '' }
         ],
-        exportHeaders: ['Date', 'Vol', 'HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', 'SL_Tgt_Pct', 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status'],
+        exportHeaders: ['Date', 'Vol', 'HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', 'SL_Tgt_Pct', 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
         rowNodes: pRowNodes,
         exportRows: pExportRows,
         exportName: 'queuelab-daily-planner',
