@@ -2026,9 +2026,12 @@
     SHIFT_END: 1,
     SERVICE_END: 2,
     OUTBOUND_END: 2,
+    CARRY_END: 2,
+    MIDNIGHT: 0.5,
     OFFPHONE_END: 2,
     BREAK_END: 3,
     SHIFT_START: 4,
+    CARRY_START: 4.5,
     BREAK_START: 5,
     OFFPHONE_START: 5,
     ABANDON: 6,
@@ -2191,7 +2194,10 @@
     var openSec = daySpec.openSec != null ? daySpec.openSec : (nIv > 0 ? (intervals[0].startSec || 0) : 0);
     var closeSec = daySpec.closeSec != null ? daySpec.closeSec : (openSec + nIv * ivSec);
     var drainSec = simOpts.drainSec != null ? Math.max(0, Number(simOpts.drainSec)) : 3600;
-    var endHorizon = closeSec + drainSec;
+    // Midnight continuity: the day closes at 24:00 and runSimulation passed the next calendar day (opening 00:00).
+    // Calls still waiting are then served by staff on duty after midnight, up to the end of that day (drainSec unused).
+    var nextDay = daySpec.nextDay && closeSec === 86400 ? daySpec.nextDay : null;
+    var endHorizon = closeSec + (nextDay ? 86400 : drainSec);
     var targetSLSec = simOpts.targetSLSec != null ? Number(simOpts.targetSLSec) : 20;
     var shortAbnSec = simOpts.shortAbandonSec != null ? Number(simOpts.shortAbandonSec) : 5;
     var slDef = simOpts.slDef || 'A';
@@ -2258,7 +2264,8 @@
       ? daySpec.agents
       : synthesizeAgentsFromIntervals(intervals, ivSec);
 
-    var agents = rawAgents.map(function (ag, idx) {
+    var carryIn = daySpec.carryIn || null;
+    function makeAgent(ag, idx) {
       return {
         idx: idx,
         id: ag.id || ('A' + String(idx + 1).padStart(3, '0')),
@@ -2272,6 +2279,16 @@
         pendingOffPhones: [],
         pendingShiftEnd: false,
         occCheckPending: false,
+        outSpans: ag.spans || [{ start: ag.startSec, end: ag.endSec }],
+        outBreaks: ag.breaks || [],
+        spanEnd: null,
+        carry: [],
+        continues: false,
+        released: false,
+        onlyNextDay: false,
+        worked: false,
+        capLoggedBase: 0,
+        capBusyBase: 0,
         currentCall: null,
         currentOutbound: null,
         inboundBusySec: 0,
@@ -2286,7 +2303,21 @@
         currentDetail: '',
         stateQueueStart: 0
       };
-    });
+    }
+    var agents = rawAgents.map(makeAgent);
+    // Agents still finishing yesterday's work start the day busy; add those who are not on today's roster
+    if (carryIn) {
+      var byIdIn = {};
+      agents.forEach(function (a) { byIdIn[a.id] = a; });
+      Object.keys(carryIn.segs).forEach(function (cid) {
+        var segs = carryIn.segs[cid];
+        if (!byIdIn[cid]) {
+          byIdIn[cid] = makeAgent({ id: cid, startSec: openSec, endSec: openSec, spans: [], breaks: [] }, agents.length);
+          agents.push(byIdIn[cid]);
+        }
+        byIdIn[cid].carry = segs.slice().sort(function (a, b) { return a.s - b.s; });
+      });
+    }
 
     // Per-interval accumulators
     var ivStats = [];
@@ -2414,6 +2445,7 @@
           }
         }
         ag.state = newState;
+        if (newState !== 'OFF_SHIFT') ag.worked = true;
         ag.lastStateChange = t;
         ag.currentDetail = detail || '';
         ag.stateQueueStart = fifo.length;
@@ -2449,72 +2481,156 @@
     var offered = 0, answered = 0, answeredInT = 0, blocked = 0, abandoned = 0, shortAbandons = 0, abandonedAfterT = 0;
     var waitSumAns = 0, maxWait = 0, maxQueueLen = 0, outboundHandled = 0;
     var callStatus = {}; // id -> 'WAITING' | 'SERVED' | 'ABANDONED'
+    var breaksSkippedAtShiftEnd = 0;
+    var carryOut = { segs: {}, idle: {}, dropOpeningBreak: {} };
+    var released = false; // true once no work from this day is left after midnight
+
+    /* Remember work that runs past 24:00 so the next day starts with that agent busy */
+    function addCarry(ag, s, e, state, ref) {
+      if (!nextDay || e <= closeSec + 1e-9) return;
+      (carryOut.segs[ag.id] = carryOut.segs[ag.id] || []).push({ s: Math.max(s, closeSec) - closeSec, e: e - closeSec, state: state, ref: ref });
+    }
+
+    /* Off-phone shrinkage & adherence unavailability for one shift span (seeded share matching analytical effectiveAgents) */
+    function planOffPhone(agBreaks, sp, ivList, oSec, cSec, rng, emit) {
+      if (!applyShrinkAdh) return;
+      var sStart = Math.max(oSec, sp.start);
+      var sEnd = Math.min(cSec, sp.end);
+      for (var k = 0; k < ivList.length; k++) {
+        var iv0 = oSec + k * ivSec, iv1 = iv0 + ivSec;
+        if (iv1 <= sStart || iv0 >= sEnd) continue;
+        var ivDef = ivList[k];
+        var absRate = K.clamp(ivDef.absenteeism != null ? ivDef.absenteeism : 0, 0, 0.99);
+        var shr = K.clamp(ivDef.shrinkage != null ? ivDef.shrinkage : 0, 0, 0.99);
+        var adh = K.clamp(ivDef.adherence != null ? ivDef.adherence : 1, 0.01, 1);
+        var unavailFrac = 1 - (1 - absRate) * (1 - shr) * adh;
+        if (unavailFrac <= 1e-6) continue;
+        // Build exact non-break sub-segments inside [ovStart, ovEnd] so off-phone never collides with breaks
+        var ovStart = Math.max(iv0, sStart), ovEnd = Math.min(iv1, sEnd);
+        var brkOv = [];
+        for (var bi = 0; bi < agBreaks.length; bi++) {
+          var br = agBreaks[bi];
+          var b0 = Math.max(ovStart, br.start), b1 = Math.min(ovEnd, br.end);
+          if (b1 > b0) brkOv.push([b0, b1]);
+        }
+        brkOv.sort(function (a, b) { return a[0] - b[0]; });
+        var segs = [];
+        var curPos = ovStart;
+        for (var bk = 0; bk < brkOv.length; bk++) {
+          if (brkOv[bk][0] > curPos + 0.5) segs.push([curPos, brkOv[bk][0]]);
+          if (brkOv[bk][1] > curPos) curPos = brkOv[bk][1];
+        }
+        if (ovEnd > curPos + 0.5) segs.push([curPos, ovEnd]);
+        var freeDur = 0;
+        for (var sgi = 0; sgi < segs.length; sgi++) freeDur += (segs[sgi][1] - segs[sgi][0]);
+        if (freeDur <= 1) continue;
+        // Stochastic: each sub-segment is hit with probability p for length x share / p, so the expected time equals the plan.
+        // Deterministic: each sub-segment always gets its exact share.
+        var p = simOpts.stochasticOffPhone ? Math.min(1, 2 * unavailFrac) : 1;
+        for (var sgj = 0; sgj < segs.length; sgj++) {
+          var seg0 = segs[sgj][0], seg1 = segs[sgj][1];
+          var segLen = seg1 - seg0;
+          var segOff = segLen * unavailFrac / p;
+          if (segLen * unavailFrac <= 0.1) continue;
+          if (simOpts.stochasticOffPhone && rng() >= p) continue;
+          var slack = Math.max(0, segLen - segOff);
+          var offStart = seg0 + rng() * slack * (simOpts.stochasticOffPhone ? 1 : 0.85);
+          emit(offStart, segOff);
+        }
+      }
+    }
 
     // Schedule agent shifts & breaks
+    var ownCount = agents.length;
+    var offPlans = agents.map(function (ag) {
+      return ag.spans.map(function (sp) {
+        var list = [];
+        if (sp.end > sp.start) planOffPhone(ag.breaks, sp, intervals, openSec, closeSec, offRng, function (t, dur) { list.push({ t: t, dur: dur }); });
+        return list;
+      });
+    });
+
+    // Extend the roster past midnight with the next day's shifts (only used to serve calls still waiting)
+    var nRaw = [], nextAgs = [];
+    if (nextDay) {
+      var nIvs = nextDay.intervals || [];
+      nRaw = (nextDay.agents && nextDay.agents.length > 0) ? nextDay.agents : synthesizeAgentsFromIntervals(nIvs, ivSec);
+      var byIdNext = {};
+      agents.forEach(function (a) { byIdNext[a.id] = a; });
+      nRaw.forEach(function (raw, nIdx) {
+        var nId = raw.id || ('A' + String(nIdx + 1).padStart(3, '0'));
+        var ag = byIdNext[nId];
+        if (!ag) {
+          ag = byIdNext[nId] = makeAgent({ id: nId, startSec: closeSec + raw.startSec, endSec: closeSec + raw.endSec, spans: [], breaks: [] }, agents.length);
+          ag.onlyNextDay = true;
+          agents.push(ag);
+        }
+        nextAgs[nIdx] = ag;
+        var spans = ag.spans.slice();
+        (raw.spans || [{ start: raw.startSec, end: raw.endSec }]).forEach(function (sp) {
+          // A shift running through midnight is one continuous shift, not an end followed by a start
+          var j = -1;
+          for (var q = 0; q < spans.length; q++) if (sp.start === 0 && Math.abs(spans[q].end - closeSec) < 1e-6) j = q;
+          if (j >= 0) {
+            spans[j] = { start: spans[j].start, end: closeSec + sp.end };
+            ag.continues = true;
+          } else {
+            spans.push({ start: closeSec + sp.start, end: closeSec + sp.end, ext: true });
+          }
+        });
+        (raw.breaks || []).forEach(function (b) {
+          var whole = null;
+          if (b.start === 0) ag.breaks.forEach(function (own) { if (!own.ext && Math.abs(own.end - closeSec) < 1e-6 && own.type === (b.type || 'Break')) whole = own; });
+          if (whole) { whole.end = closeSec + b.end; whole.straddles = true; }
+          else ag.breaks.push({ start: closeSec + b.start, end: closeSec + b.end, type: b.type || 'Break', started: false, ext: true });
+        });
+        ag.spans = spans;
+      });
+    }
+
+    function scheduleSpan(ag, sp) {
+      if (sp.ext) schedule(sp.start, 'SHIFT_START', { ag: ag, span: sp, ext: true });
+      schedule(sp.end, 'SHIFT_END', { ag: ag, ext: true });
+    }
+
+    /* Next day's shifts, breaks and off-phone time (same seed as that day's own run), shifted by 24h */
+    function scheduleAfterMidnight() {
+      var nIvs = nextDay.intervals || [];
+      var nOpen = nextDay.openSec != null ? nextDay.openSec : 0;
+      var nClose = nextDay.closeSec != null ? nextDay.closeSec : nOpen + nIvs.length * ivSec;
+      var nRng = mulberry32(hashSeed(simOpts.seed || 1, nextDay.dayIdx || 0, 777 + (daySpec.repIdx || 0)));
+      agents.forEach(function (ag) {
+        ag.spans.forEach(function (sp) { if (sp.ext || sp.end > closeSec) scheduleSpan(ag, sp); });
+        ag.breaks.forEach(function (b) { if (b.ext) schedule(b.start, 'BREAK_START', { ag: ag, brk: b, ext: true }); });
+      });
+      nRaw.forEach(function (raw, nIdx) {
+        var ag = nextAgs[nIdx];
+        (raw.spans || [{ start: raw.startSec, end: raw.endSec }]).forEach(function (sp) {
+          planOffPhone(raw.breaks || [], sp, nIvs, nOpen, nClose, nRng, function (t, dur) {
+            schedule(closeSec + t, 'OFFPHONE_START', { ag: ag, dur: dur, ext: true });
+          });
+        });
+      });
+    }
+
+    if (nextDay) schedule(closeSec, 'MIDNIGHT', null);
+
     for (var ai = 0; ai < agents.length; ai++) {
       var ag = agents[ai];
       for (var si = 0; si < ag.spans.length; si++) {
         var sp = ag.spans[si];
-        schedule(sp.start, 'SHIFT_START', { ag: ag });
-        schedule(sp.end, 'SHIFT_END', { ag: ag });
-        // Off-phone shrinkage & adherence unavailability (deterministic seeded share matching analytical effectiveAgents)
-        if (applyShrinkAdh) {
-          var sStart = Math.max(openSec, sp.start);
-          var sEnd = Math.min(closeSec, sp.end);
-          for (var k = 0; k < nIv; k++) {
-            var iv0 = openSec + k * ivSec, iv1 = iv0 + ivSec;
-            if (iv1 <= sStart || iv0 >= sEnd) continue;
-            var ivDef = intervals[k];
-            var absRate = K.clamp(ivDef.absenteeism != null ? ivDef.absenteeism : 0, 0, 0.99);
-            var shr = K.clamp(ivDef.shrinkage != null ? ivDef.shrinkage : 0, 0, 0.99);
-            var adh = K.clamp(ivDef.adherence != null ? ivDef.adherence : 1, 0.01, 1);
-            var unavailFrac = 1 - (1 - absRate) * (1 - shr) * adh;
-            if (unavailFrac <= 1e-6) continue;
-            // Build exact non-break sub-segments inside [ovStart, ovEnd] so off-phone never collides with breaks
-            var ovStart = Math.max(iv0, sStart), ovEnd = Math.min(iv1, sEnd);
-            var brkOv = [];
-            for (var bi = 0; bi < ag.breaks.length; bi++) {
-              var br = ag.breaks[bi];
-              var b0 = Math.max(ovStart, br.start), b1 = Math.min(ovEnd, br.end);
-              if (b1 > b0) brkOv.push([b0, b1]);
-            }
-            brkOv.sort(function (a, b) { return a[0] - b[0]; });
-            var segs = [];
-            var curPos = ovStart;
-            for (var bk = 0; bk < brkOv.length; bk++) {
-              if (brkOv[bk][0] > curPos + 0.5) segs.push([curPos, brkOv[bk][0]]);
-              if (brkOv[bk][1] > curPos) curPos = brkOv[bk][1];
-            }
-            if (ovEnd > curPos + 0.5) segs.push([curPos, ovEnd]);
-            var freeDur = 0;
-            for (var sgi = 0; sgi < segs.length; sgi++) freeDur += (segs[sgi][1] - segs[sgi][0]);
-            if (freeDur <= 1) continue;
-            var offDur = freeDur * unavailFrac;
-            if (simOpts.stochasticOffPhone) {
-              if (offRng() < unavailFrac && segs.length > 0) {
-                var rSeg = segs[Math.floor(offRng() * segs.length)];
-                var rLen = rSeg[1] - rSeg[0];
-                var dStoch = Math.min(offDur / unavailFrac * 0.5, rLen * 0.9);
-                var os = rSeg[0] + offRng() * Math.max(0, rLen - dStoch);
-                schedule(os, 'OFFPHONE_START', { ag: ag, dur: dStoch });
-              }
-            } else {
-              // Deterministic share inside non-break sub-segments -> exact expected capacity parity
-              for (var sgj = 0; sgj < segs.length; sgj++) {
-                var seg0 = segs[sgj][0], seg1 = segs[sgj][1];
-                var segLen = seg1 - seg0;
-                var segOff = segLen * unavailFrac;
-                if (segOff <= 0.1) continue;
-                var slack = Math.max(0, segLen - segOff);
-                var offStart = seg0 + offRng() * slack * 0.85;
-                schedule(offStart, 'OFFPHONE_START', { ag: ag, dur: segOff });
-              }
-            }
-          }
-        }
+        if (sp.ext) continue; // scheduled at midnight, only if needed
+        schedule(sp.start, 'SHIFT_START', { ag: ag, span: sp });
+        if (!(nextDay && sp.end > closeSec)) schedule(sp.end, 'SHIFT_END', { ag: ag });
+        var plan = (offPlans[ai] || [])[si] || [];
+        for (var oj2 = 0; oj2 < plan.length; oj2++) schedule(plan[oj2].t, 'OFFPHONE_START', { ag: ag, dur: plan[oj2].dur });
       }
+      for (var ce = 0; ce < ag.carry.length; ce++) schedule(openSec + ag.carry[ce].s, 'CARRY_START', { ag: ag });
       for (var bj = 0; bj < ag.breaks.length; bj++) {
-        schedule(ag.breaks[bj].start, 'BREAK_START', { ag: ag, brk: ag.breaks[bj] });
+        var brk0 = ag.breaks[bj];
+        // Yesterday already served this (deferred) midnight break: it arrives as carried work instead
+        if (brk0.ext || (carryIn && carryIn.dropOpeningBreak[ag.id] && brk0.start === openSec)) continue;
+        schedule(brk0.start, 'BREAK_START', { ag: ag, brk: brk0 });
       }
     }
 
@@ -2546,18 +2662,26 @@
       return cur;
     }
 
+    /* The occupancy cap is a daily budget: after a continuing midnight it restarts at 00:00, as in the next day's own run */
+    function rebaseCapAtMidnight() {
+      agents.forEach(function (ag) {
+        ag.capLoggedBase = getAgentLoggedSec(ag, closeSec);
+        ag.capBusyBase = getAgentBusySec(ag, closeSec);
+      });
+    }
+
     function agentCanTakeCall(ag, t) {
       if (!occCapEnabled) return true;
-      var logged = getAgentLoggedSec(ag, t);
-      var busy = getAgentBusySec(ag, t);
+      var logged = getAgentLoggedSec(ag, t) - ag.capLoggedBase;
+      var busy = getAgentBusySec(ag, t) - ag.capBusyBase;
       return busy < occCap * Math.max(logged, 1800) - 1e-9;
     }
 
     function scheduleOccCheckIfNeeded(ag, t) {
       if (!occCapEnabled || ag.occCheckPending || ag.state !== 'IDLE') return;
       if (fifo.length === 0 && pendingOutbounds.length === 0) return;
-      var logged = getAgentLoggedSec(ag, t);
-      var busy = getAgentBusySec(ag, t);
+      var logged = getAgentLoggedSec(ag, t) - ag.capLoggedBase;
+      var busy = getAgentBusySec(ag, t) - ag.capBusyBase;
       var targetLogged = Math.max(1800, busy / occCap);
       var wakeT = t + Math.max(1, targetLogged - logged + 0.05);
       if (wakeT <= endHorizon) {
@@ -2571,7 +2695,7 @@
       var best = null;
       for (var i = 0; i < agents.length; i++) {
         var ag = agents[i];
-        if (ag.state === 'IDLE') {
+        if (ag.state === 'IDLE' && ag.carry.length === 0 && !ag.released) {
           if (agentCanTakeCall(ag, t)) {
             if (!best || ag.idleSince < best.idleSince || (ag.idleSince === best.idleSince && ag.idx < best.idx)) {
               best = ag;
@@ -2602,6 +2726,7 @@
       ag.inCallsHandled++;
       setAgentState(ag, 'ON_CALL', t, (trackCalls && inCallLog[call.id]) ? inCallLog[call.id].ref : ('IN-call-' + String(call.id).padStart(2, '0')));
       schedule(t + call.service, 'SERVICE_END', { ag: ag, call: call });
+      addCarry(ag, t, t + call.service, 'ON_CALL', 'IN-call-' + String(call.id).padStart(2, '0'));
       if (trackCalls && inCallLog[call.id]) {
         var recIn = inCallLog[call.id];
         recIn.answerSec = t;
@@ -2623,6 +2748,7 @@
       ivStats[ob.intervalIdx].outboundCalls++;
       setAgentState(ag, 'OUTBOUND', t, (trackCalls && obCallLog[ob.id]) ? obCallLog[ob.id].ref : ('OB-call-' + String(ob.id).padStart(2, '0')));
       schedule(t + ob.duration, 'OUTBOUND_END', { ag: ag, ob: ob });
+      addCarry(ag, t, t + ob.duration, 'OUTBOUND', 'OB-call-' + String(ob.id).padStart(2, '0'));
       if (trackCalls && obCallLog[ob.id]) {
         var recOb = obCallLog[ob.id];
         recOb.answerSec = t;
@@ -2633,31 +2759,67 @@
       }
     }
 
+    function takeBreak(ag, t) {
+      var brk = ag.pendingBreaks.shift();
+      var dur = Math.max(0, brk.end - brk.start);
+      setAgentState(ag, 'BREAK', t, brk.type || 'Break');
+      schedule(t + dur, 'BREAK_END', { ag: ag });
+      if (!brk.ext) {
+        addCarry(ag, t, t + dur, 'BREAK', brk.type || 'Break');
+        if (brk.straddles && nextDay) carryOut.dropOpeningBreak[ag.id] = true;
+      }
+    }
+
+    function takeOffPhone(ag, t) {
+      var off = ag.pendingOffPhones.shift();
+      var offDur = off.dur;
+      if (ag.spanEnd != null && t + offDur > ag.spanEnd) offDur = Math.max(0, ag.spanEnd - t);
+      if (offDur <= 0.1) return false;
+      setAgentState(ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
+      schedule(t + offDur, 'OFFPHONE_END', { ag: ag });
+      if (!off.ext) addCarry(ag, t, t + offDur, 'OFF_PHONE', 'Off-Phone / Shrinkage');
+      return true;
+    }
+
+    /* The shift is over: breaks still waiting are not taken (counted, never hidden) */
+    function dropPending(ag) {
+      for (var i = 0; i < ag.pendingBreaks.length; i++) if (!ag.pendingBreaks[i].ext) breaksSkippedAtShiftEnd++;
+      ag.pendingBreaks.length = 0;
+      ag.pendingOffPhones.length = 0;
+    }
+
     function handleAgentFree(ag, t) {
-      // Pending breaks take top priority and always run in full
-      if (ag.pendingBreaks.length > 0) {
-        var brk = ag.pendingBreaks.shift();
-        var dur = Math.max(0, brk.end - brk.start);
-        setAgentState(ag, 'BREAK', t, brk.type || 'Break');
-        schedule(t + dur, 'BREAK_END', { ag: ag });
+      // Work carried over from yesterday comes first: it was already under way
+      if (ag.carry.length > 0 && openSec + ag.carry[0].s <= t + 1e-6) {
+        var seg = ag.carry.shift();
+        var segLen = seg.e - seg.s;
+        setAgentState(ag, seg.state, t, 'Carried over: ' + seg.ref);
+        schedule(t + segLen, 'CARRY_END', { ag: ag });
+        addCarry(ag, t, t + segLen, seg.state, seg.ref);
         return;
       }
+      // Shift end wins over deferred breaks: never start a break or off-phone after the shift is over
       if (ag.pendingShiftEnd) {
-        ag.pendingOffPhones.length = 0;
+        dropPending(ag);
         ag.pendingShiftEnd = false;
         setAgentState(ag, 'OFF_SHIFT', t);
         return;
       }
-      if (ag.pendingOffPhones.length > 0) {
-        var offDur = ag.pendingOffPhones.shift();
-        if (ag.endSec != null && t + offDur > ag.endSec) offDur = Math.max(0, ag.endSec - t);
-        if (offDur > 0.1) {
-          setAgentState(ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
-          schedule(t + offDur, 'OFFPHONE_END', { ag: ag });
-          return;
-        }
+      // Pending breaks take top priority and always run in full
+      if (ag.released) ag.pendingBreaks = ag.pendingBreaks.filter(function (b) { return !b.ext; });
+      if (ag.pendingBreaks.length > 0) {
+        takeBreak(ag, t);
+        return;
       }
-      if (agentCanTakeCall(ag, t)) {
+      if (ag.released) ag.pendingOffPhones = ag.pendingOffPhones.filter(function (o) { return !o.ext; });
+      while (ag.pendingOffPhones.length > 0) {
+        if (takeOffPhone(ag, t)) return;
+      }
+      if (ag.released) {
+        setAgentState(ag, 'OFF_SHIFT', t);
+        return;
+      }
+      if (ag.carry.length === 0 && agentCanTakeCall(ag, t)) {
         // Pull head of FIFO waiting queue (inbound priority)
         while (fifo.length > 0) {
           var nextCall = fifo.shift();
@@ -2666,8 +2828,9 @@
             return;
           }
         }
-        // Pull queued outbound work only when inbound queue is empty
-        if (pendingOutbounds.length > 0) {
+        // Pull queued outbound work only when inbound queue is empty.
+        // Not after a continuing midnight: tomorrow's inbound calls would outrank it.
+        if (pendingOutbounds.length > 0 && !(nextDay && t >= closeSec - 1e-9)) {
           var nextOb = pendingOutbounds.shift();
           startOutboundOnAgent(ag, nextOb, t);
           return;
@@ -2677,17 +2840,47 @@
       scheduleOccCheckIfNeeded(ag, t);
     }
 
+    /* After midnight, once nothing from this day is waiting, the next day's staff are handed over to its own run */
+    function releaseAfterMidnight(t) {
+      released = true;
+      agents.forEach(function (ag) {
+        if (!ag.continues && !ag.onlyNextDay && !ag.spans.some(function (s) { return s.ext; })) return;
+        ag.released = true;
+        if (ag.state === 'IDLE' && ag.carry.length === 0) {
+          if (ag.continues) carryOut.idle[ag.id] = ag.idleSince - closeSec;
+          setAgentState(ag, 'OFF_SHIFT', Math.max(t, ag.lastStateChange));
+        }
+      });
+    }
+
     // Main event loop
     while (heap.size() > 0) {
       var ev = heap.pop();
       var t = ev.t;
       if (t > endHorizon) break;
       var p = ev.p;
+      if (released && p && p.ext) continue;
 
       switch (ev.type) {
         case 'SHIFT_START':
+          // Still on a transaction from an earlier shift that ended before this one: its deferred breaks have lapsed
+          if (p.ag.pendingShiftEnd && p.ag.spanEnd != null && p.span.start > p.ag.spanEnd + 1e-6) dropPending(p.ag);
           p.ag.pendingShiftEnd = false;
+          p.ag.spanEnd = p.span.end;
           if (p.ag.state === 'OFF_SHIFT') handleAgentFree(p.ag, t);
+          if (carryIn && t === openSec && p.ag.state === 'IDLE' && carryIn.idle[p.ag.id] <= 0) p.ag.idleSince = openSec + carryIn.idle[p.ag.id];
+          break;
+        case 'MIDNIGHT':
+          rebaseCapAtMidnight();
+          if (fifo.length === 0) releaseAfterMidnight(t);
+          else scheduleAfterMidnight();
+          break;
+        case 'CARRY_START':
+          if (p.ag.state === 'OFF_SHIFT') { p.ag.pendingShiftEnd = true; handleAgentFree(p.ag, t); }
+          else if (p.ag.state === 'IDLE') handleAgentFree(p.ag, t);
+          break;
+        case 'CARRY_END':
+          handleAgentFree(p.ag, t);
           break;
         case 'SHIFT_END':
           if (p.ag.state === 'ON_CALL' || p.ag.state === 'OUTBOUND' || p.ag.state === 'BREAK' || p.ag.state === 'OFF_PHONE' ||
@@ -2702,6 +2895,8 @@
           if (p.ag.state === 'IDLE') {
             setAgentState(p.ag, 'BREAK', t, p.brk.type || 'Break');
             schedule(t + Math.max(0, p.brk.end - p.brk.start), 'BREAK_END', { ag: p.ag });
+          } else if (p.ag.state === 'OFF_SHIFT') {
+            if (!p.brk.ext) breaksSkippedAtShiftEnd++;
           } else {
             // Queue deferred break in full regardless of current state (never drop!)
             p.ag.pendingBreaks.push(p.brk);
@@ -2712,13 +2907,13 @@
           break;
         case 'OFFPHONE_START':
           if (p.ag.state === 'IDLE') {
-            var directOffDur = (p.ag.endSec != null && t + p.dur > p.ag.endSec) ? Math.max(0, p.ag.endSec - t) : p.dur;
+            var directOffDur = (p.ag.spanEnd != null && t + p.dur > p.ag.spanEnd) ? Math.max(0, p.ag.spanEnd - t) : p.dur;
             if (directOffDur > 0.1) {
               setAgentState(p.ag, 'OFF_PHONE', t, 'Off-Phone / Shrinkage');
               schedule(t + directOffDur, 'OFFPHONE_END', { ag: p.ag });
             }
           } else if (p.ag.state !== 'OFF_SHIFT') {
-            p.ag.pendingOffPhones.push(p.dur);
+            p.ag.pendingOffPhones.push({ dur: p.dur, ext: p.ext });
           }
           break;
         case 'OFFPHONE_END':
@@ -2759,6 +2954,11 @@
             }
           }
           pendingOutbounds.push(p);
+          // An idle agent under the cap may take the head of the outbound queue; capped idle agents get a wake-up check
+          if (fifo.length === 0) {
+            var obNext = findLongestIdleAgent(t);
+            if (obNext) startOutboundOnAgent(obNext, pendingOutbounds.shift(), t);
+          }
           break;
         }
         case 'OUTBOUND_END':
@@ -2840,6 +3040,10 @@
             if (recordLog && eventLog.length < maxLogEvents) {
               eventLog.push({ t: t, type: 'ARR_Q', callId: p.id, patience: isFinite(effPat) ? effPat : null, q: fifo.length });
             }
+            // With the occupancy cap, an agent can be idle and eligible while calls queue: serve the head (FIFO).
+            // This also schedules the wake-up check for idle agents who are still over the cap.
+            var headAg = findLongestIdleAgent(t);
+            if (headAg) startCallOnAgent(headAg, fifo.shift(), t);
           }
           break;
         }
@@ -2871,11 +3075,13 @@
           break;
         }
       }
+      if (nextDay && !released && t >= closeSec && fifo.length === 0) releaseAfterMidnight(t);
     }
 
     // Flush remaining agent time up to closeSec
     for (var af = 0; af < agents.length; af++) {
       var agf = agents[af];
+      for (var pb = 0; pb < agf.pendingBreaks.length; pb++) if (!agf.pendingBreaks[pb].ext) breaksSkippedAtShiftEnd++;
       if (agf.state !== 'OFF_SHIFT') setAgentState(agf, 'OFF_SHIFT', Math.max(agf.lastStateChange, closeSec));
     }
 
@@ -2951,7 +3157,15 @@
       integrityDiagnostics.push(dayTotOccRes.diagnostic);
     }
 
-    var dayAgentSummaries = agents.map(function (ag) {
+    var reported = agents.filter(function (ag) { return !ag.onlyNextDay || ag.worked; });
+    if (reported.length !== agents.length) {
+      var newIdx = {};
+      reported.forEach(function (ag, i) { newIdx[ag.idx] = i; });
+      eventLog.forEach(function (e) { if (e.agentIdx != null) e.agentIdx = newIdx[e.agentIdx]; });
+      if (agentStateEvents) agentStateEvents.forEach(function (e) { e.agentIdx = newIdx[e.agentIdx]; });
+      reported.forEach(function (ag, i) { ag.idx = i; });
+    }
+    var dayAgentSummaries = reported.map(function (ag) {
       var eff = ag.inboundBusySec + ag.outboundBusySec + ag.idleSec;
       var agOccRes = evaluateRawRealizedOccupancy(ag.inboundBusySec + ag.outboundBusySec, eff, { scope: 'agent', date: daySpec.date || null, agentId: ag.id });
       if (agOccRes.integrityError && agOccRes.diagnostic) integrityDiagnostics.push(agOccRes.diagnostic);
@@ -2960,8 +3174,8 @@
         id: ag.id,
         startSec: ag.startSec,
         endSec: ag.endSec,
-        spans: ag.spans,
-        breaks: ag.breaks.map(function (b) { return { start: b.start, end: b.end, type: b.type || 'Break' }; }),
+        spans: ag.onlyNextDay ? ag.spans : ag.outSpans,
+        breaks: ag.outBreaks.map(function (b) { return { start: b.start, end: b.end, type: b.type || 'Break' }; }),
         inCalls: ag.inCallsHandled,
         obCalls: ag.obCallsHandled,
         loggedSec: ag.totalLoggedSec,
@@ -2995,6 +3209,7 @@
       outboundCalls: outboundHandled,
       outboundUnfinished: pendingOutbounds.length,
       outboundOffered: outboundStream ? outboundStream.length : 0,
+      breaksSkippedAtShiftEnd: breaksSkippedAtShiftEnd,
       sl: daySLObj.sl,
       answerPct: daySLObj.answerPct,
       blockPct: offered > 0 ? blocked / offered : null,
@@ -3025,8 +3240,8 @@
       dayMetrics.replayLog = {
         openSec: openSec,
         closeSec: closeSec,
-        agentCount: agents.length,
-        agentIds: agents.map(function (x) { return x.id; }),
+        agentCount: reported.length,
+        agentIds: reported.map(function (x) { return x.id; }),
         events: eventLog,
         truncated: eventLog.length >= maxLogEvents
       };
@@ -3042,6 +3257,7 @@
         dayMetrics.agentTimeline = agentStateEvents;
       }
     }
+    if (nextDay) dayMetrics.carryOut = carryOut;
     return dayMetrics;
   }
 
@@ -3093,6 +3309,17 @@
     return { rawOccupancy: raw, occupancy: raw, valid: false, integrityError: true, withinToleranceExcess: false, diagnostic: Object.assign({ scope: c.scope || 'interval', date: c.date || null, intervalIdx: c.intervalIdx != null ? c.intervalIdx : null, intervalLabel: c.intervalLabel || null, agentId: c.agentId || null, numeratorSec: num, denominatorSec: den, rawOccupancy: raw, excess: excess, reason: 'Realized occupancy ' + (raw * 100).toFixed(4) + '% exceeds 100% beyond tolerance (' + tol + ').' }, c) };
   }
 
+  /* True when the first day closes at 24:00 and the second is the next calendar date, opening at 00:00 */
+  function continuesIntoNextDay(day, next) {
+    if (!day || !next || day.closeSec !== 86400 || next.openSec !== 0) return false;
+    function ordinal(s) {
+      var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+      return m ? Math.round(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000) : null;
+    }
+    var a = ordinal(day.date), b = ordinal(next.date);
+    return a !== null && b !== null && b === a + 1;
+  }
+
   /* Run multi-replication simulation across all days */
   function runSimulation(days, simOpts, onProgress) {
     var K = root.WFM_KERNEL;
@@ -3114,6 +3341,7 @@
       var rInH = 0, rOutH = 0, rEff = 0, rObOff = 0, rObCalls = 0;
       var allDaysMet = true;
       var repIntegrityErr = false;
+      var carry = null; // work still under way at 24:00, handed to the next calendar day
 
       for (var d = 0; d < days.length; d++) {
         var day = days[d];
@@ -3125,7 +3353,10 @@
         // Daily Planner targets apply to that day's simulated hit rate and SL threshold
         var dayOpts = Object.assign({}, simOpts);
         ['targetSL', 'targetSLSec', 'targetASA', 'targetAnswer'].forEach(function (tk) { if (day[tk] != null) dayOpts[tk] = day[tk]; });
-        var dm = simulateDay(Object.assign({}, day, { dayIdx: d, repIdx: r }), dayOpts, arrStream, obStream, rec, recCalls);
+        var next = continuesIntoNextDay(day, days[d + 1]) ? Object.assign({}, days[d + 1], { dayIdx: d + 1 }) : null;
+        var dm = simulateDay(Object.assign({}, day, { dayIdx: d, repIdx: r, carryIn: carry, nextDay: next }), dayOpts, arrStream, obStream, rec, recCalls);
+        carry = dm.carryOut || null;
+        delete dm.carryOut;
         if (dm.integrityError) {
           repIntegrityErr = true;
           if (simIntegrityDiagnostics.length < 20 && dm.integrityDiagnostics) {
@@ -3145,6 +3376,7 @@
               shortAbandons: dm.shortAbandons, inQueueEnd: dm.inQueueEnd,
               outboundOffered: dm.outboundOffered, outboundCalls: dm.outboundCalls,
               outboundUnfinished: dm.outboundUnfinished,
+              breaksSkippedAtShiftEnd: dm.breaksSkippedAtShiftEnd,
               sl: dm.sl, asa: dm.asa, maxWait: dm.maxWait, blockPct: dm.blockPct,
               realizedOccupancy: dm.realizedOccupancy, rawRealizedOccupancy: dm.rawRealizedOccupancy,
               integrityError: dm.integrityError, integrityDiagnostics: dm.integrityDiagnostics
@@ -3259,6 +3491,7 @@
         outboundOffered: summarize(list.map(function (x) { return x.outboundOffered || 0; })).mean,
         outboundCalls: summarize(list.map(function (x) { return x.outboundCalls; })).mean,
         outboundUnfinished: summarize(list.map(function (x) { return x.outboundUnfinished || 0; })).mean,
+        breaksSkippedAtShiftEnd: summarize(list.map(function (x) { return x.breaksSkippedAtShiftEnd || 0; })).mean,
         sl: slSum, answerPct: ansSum, asa: asaSum, blockPct: blkSum, abandonPct: abnSum,
         totalOccupancy: occSum, inboundOccupancy: inOccSum,
         integrityError: dayHasErr,
@@ -3663,7 +3896,7 @@
   }
 
   /* Step 2 helper: smallest number of shifts S*(d) whose on-floor coverage (breaks removed) meets r in every interval */
-  function solveMinDailyShifts(reqCurve, starts, effShiftDur, openSec, ivSec, nIv, rules, totalBreakSec) {
+  function solveMinDailyShifts(reqCurve, starts, effShiftDur, openSec, ivSec, nIv, rules, totalBreakSec, info) {
     var peakReq = 0, sumReq = 0;
     for (var i = 0; i < nIv; i++) {
       var v = reqCurve[i] || 0;
@@ -3694,7 +3927,33 @@
       lo = hi;
       hi = Math.min(cap, hi * 2);
     }
-    if (!feasible(hi)) return hi;
+    if (!feasible(hi)) {
+      // No headcount up to the search limit covers every interval (shift/break placement cannot close the gap).
+      // Report the smallest count reaching the best coverage found, and say so.
+      var deficit = function (c) {
+        var bd = buildDaySchedule(c, maskedReq, starts, effShiftDur, openSec, ivSec, nIv, rules, null, null, false, false);
+        var tot = 0;
+        for (var i2 = 0; i2 < nIv; i2++) {
+          var d2 = (maskedReq[i2] || 0) - (bd.cov.scheduledHC[i2] - bd.cov.breakAgents[i2]);
+          if (d2 > 0.05) tot += d2;
+        }
+        return { c: c, total: tot, intervals: bd.shortfallIv };
+      };
+      var best = null;
+      var scanTo = Math.min(cap, lb * 2 + 20);
+      for (var c2 = lb; c2 <= scanTo; c2++) {
+        var cur = deficit(c2);
+        if (!best || cur.total < best.total - 1e-9) best = cur;
+      }
+      if (deficit(cap).total < best.total - 1e-9) {
+        for (var c3 = scanTo + 1; c3 <= cap; c3++) {
+          var cur3 = deficit(c3);
+          if (cur3.total < best.total - 1e-9) best = cur3;
+        }
+      }
+      if (info) info.gap = best;
+      return best.c;
+    }
     while (lo + 1 < hi) {
       var mid = Math.floor((lo + hi) / 2);
       if (feasible(mid)) hi = mid;
@@ -4197,7 +4456,9 @@
       var sStar = 0;
       if (mz.starts.length > 0) {
         var netZ = netRequirement(mz, carryInFrom(mz.prevIdx >= 0 ? idealByDay[mz.prevIdx] : null));
-        sStar = solveMinDailyShifts(netZ, mz.starts, mz.effShiftDur, mz.openSec, ivSec, mz.nIvE, rules, totalBreakSec);
+        var solveInfo = {};
+        sStar = solveMinDailyShifts(netZ, mz.starts, mz.effShiftDur, mz.openSec, ivSec, mz.nIvE, rules, totalBreakSec, solveInfo);
+        if (solveInfo.gap) warnings.push(mz.dm.date + ': no number of shifts covers every interval with breaks placed; required shifts shown (' + sStar + ') is the smallest that gets closest (' + solveInfo.gap.intervals + ' interval(s) short by ' + solveInfo.gap.total.toFixed(1) + ' agent-intervals in total).');
         if (mz.nIvE > mz.nIv) idealByDay[dz] = buildDaySchedule(sStar, netZ, mz.starts, mz.effShiftDur, mz.openSec, ivSec, mz.nIvE, rules, null, null, false, false).agents;
       }
       dailyReqS.push(sStar);
@@ -8100,7 +8361,7 @@
           ['lognormal', 'Lognormal (heavy tail)']
         ]),
         numField('Lognormal CV', 'lognormalCV', null, 0.1, 'Coeff. of variation (mean=AHT).', 0.1, 3),
-        numField('Queue drain time (s)', 'drainSec', null, 60, 'After close before stopping.', 0, 14400),
+        numField('Queue drain time (s)', 'drainSec', null, 60, 'Agents leave at shift end, so this only limits how long calls still in progress or waiting are tracked after close. Not used on 24-hour days followed by the next date: waiting calls carry over to staff on duty after midnight.', 0, 14400),
         numField('Best-of-N candidates', 'bestOfNCount', null, 1, 'Deduplicated before evaluation (up to 500).', 2, 500),
         numField('Best-of-N Stage-2 Top K', 'bestOfNTopK', null, 1, 'Plus baseline.', 2, 5)
       ]),
@@ -11318,6 +11579,62 @@
     push('RULE 05', 'DES staffs overnight agents on both sides of midnight (simulated / planned time)', '1.00', f(rlEff / rlAna, 3), '0.02', Math.abs(rlEff / rlAna - 1) <= 0.02 && !rlSim.integrityError);
     var rlCsv = window.WFM_UI.parseEligibleStartsCSV('Shift,Start Time\nM,7:00\nE,03:00 PM\nN,22:30\nX,22:30\nY,08:10\nZ,abc');
     push('RULE 06', 'Eligible start CSV: header found, AM/PM read, duplicates merged, bad rows rejected', '07:00,15:00,22:30 / 2 rejected', rlCsv.times.join() + ' / ' + rlCsv.rejected.length + ' rejected', 'exact', rlCsv.times.join() === '07:00,15:00,22:30' && rlCsv.rejected.length === 2);
+
+    // ---- ENG 01-08: simulation engine regressions ----
+    function enIvs(n, shr) {
+      var a = [];
+      for (var i = 0; i < n; i++) a.push({ startSec: i * 1800, calls: 0, aht: 0, shrinkage: Array.isArray(shr) ? (shr[i] || 0) : (shr || 0), absenteeism: 0, adherence: 1 });
+      return a;
+    }
+    function enAgent(id, spans, breaks) { return { id: id, startSec: spans[0][0], endSec: spans[spans.length - 1][1], spans: spans.map(function (s) { return { start: s[0], end: s[1] }; }), breaks: breaks || [] }; }
+    function enCall(id, t, svc) { return { id: id, arrival: t, service: svc, patience: Infinity, intervalIdx: Math.floor(t / 1800) }; }
+    function enDay(date, nIv, agents, shr) { return { date: date, openSec: 0, closeSec: nIv * 1800, intervals: enIvs(nIv, shr), agents: agents }; }
+    var enC = { model: 'ERLANG_C', intervalSec: 1800 };
+    var enCap = { model: 'ERLANG_C', intervalSec: 1800, occCapEnabled: true, occCap: 0.5 };
+
+    var en1 = D.simulateDay(enDay('2027-01-01', 16, [enAgent('A1', [[0, 28800]])]), enCap,
+      [enCall(1, 1, 1000), enCall(2, 1100, 100), enCall(3, 3000, 100), enCall(4, 5000, 100), enCall(5, 9000, 100)], [], false, true);
+    push('ENG 01', 'Occupancy cap: a waiting call is served once the agent is back under the cap', '5 of 5', en1.answered + ' of ' + en1.offered, 'exact', en1.answered === 5);
+
+    var en2 = D.simulateDay(enDay('2027-01-01', 16, [enAgent('A1', [[0, 28800]])]), enCap,
+      [enCall(1, 1, 1000)], [{ id: 1, start: 1100, duration: 100, intervalIdx: 0 }, { id: 2, start: 3000, duration: 100, intervalIdx: 1 }], false, false);
+    push('ENG 02', 'Occupancy cap: queued outbound work is picked up once the agent is under the cap', '2 of 2', en2.outboundCalls + ' of ' + en2.outboundOffered, 'exact', en2.outboundCalls === 2);
+
+    var en3 = D.simulateDay(enDay('2027-01-01', 4, [enAgent('A1', [[0, 3600]], [{ start: 3000, end: 3300, type: 'Break' }])]), enC, [enCall(1, 100, 4000)], [], false, true);
+    var en3Brk = en3.agentTimeline.filter(function (e) { return e.stateCode === 'BREAK'; }).length;
+    push('ENG 03', 'No break starts after shift end; the skipped break is counted', '0 taken, 1 skipped', en3Brk + ' taken, ' + en3.breaksSkippedAtShiftEnd + ' skipped', 'exact', en3Brk === 0 && en3.breaksSkippedAtShiftEnd === 1);
+
+    var en4 = D.simulateDay(enDay('2027-01-01', 6, [enAgent('A1', [[0, 3600], [7200, 10800]])], [0, 0.5]), { model: 'ERLANG_C', intervalSec: 1800, seed: 1 }, [enCall(1, 100, 3300)], [], false, true);
+    var en4End = Math.max.apply(null, [0].concat(en4.agentTimeline.filter(function (e) { return e.stateCode === 'OFF_PHONE'; }).map(function (e) { return e.toSec; })));
+    push('ENG 04', 'Off-phone time stops at the end of the current shift span', '3600', f(en4End, 0), '1e-6', near(en4End, 3600, 1e-6));
+
+    var en5Ag = [];
+    for (var e5 = 0; e5 < 1000; e5++) en5Ag.push(enAgent('A' + e5, [[0, 28800]]));
+    var en5 = D.simulateDay(enDay('2027-01-01', 16, en5Ag, 0.2), { model: 'ERLANG_C', intervalSec: 1800, seed: 7, stochasticOffPhone: true }, [], [], false, true);
+    var en5Off = en5.agentLog.reduce(function (n, a) { return n + a.offPhoneSec; }, 0) / (1000 * 28800 * 0.2);
+    push('ENG 05', 'Random off-phone timing keeps the planned amount (actual / planned)', '1.00', f(en5Off, 3), '0.03', Math.abs(en5Off - 1) <= 0.03);
+
+    var enN1 = enDay('2027-01-01', 48, [enAgent('A1', [[82800, 86400]])]);
+    var enN2 = enDay('2027-01-02', 48, [enAgent('A1', [[0, 25200]])]);
+    var en6a = D.simulateDay(Object.assign({}, enN1, { dayIdx: 0, nextDay: Object.assign({ dayIdx: 1 }, enN2) }), enC, [enCall(1, 86100, 900), enCall(2, 86200, 100)], [], false, true);
+    push('ENG 06', 'Call waiting at 24:00 is served by the agent on duty after midnight', 'answered 2, waiting 0', 'answered ' + en6a.answered + ', waiting ' + en6a.inQueueEnd, 'exact', en6a.answered === 2 && en6a.inQueueEnd === 0);
+    var en6b = D.simulateDay(Object.assign({}, enN2, { dayIdx: 1, carryIn: en6a.carryOut }), enC, [enCall(1, 10, 60)], [], false, true);
+    var en6At = en6b.callLog[0].answerSec;
+    push('ENG 07', 'Agent busy across midnight takes nothing new until finished', '700', f(en6At, 0), '1e-6', near(en6At, 700, 1e-6));
+
+    var en8Days = [enDay('2027-01-01', 48, [enAgent('A1', [[82800, 86400]])]), enDay('2027-01-02', 48, [enAgent('A1', [[0, 25200]])])];
+    en8Days[0].intervals[47] = { startSec: 84600, calls: 1, aht: 3600, shrinkage: 0, absenteeism: 0, adherence: 1 };
+    en8Days[1].intervals[0] = { startSec: 0, calls: 1, aht: 60, shrinkage: 0, absenteeism: 0, adherence: 1 };
+    var en8 = D.runSimulation(en8Days, { model: 'ERLANG_C', intervalSec: 1800, replications: 1, seed: 11, arrivalMode: 'exact', distribution: 'lognormal', lognormalCV: 0 });
+    var en8a = en8.callLogs['2027-01-01'].calls[0], en8b = en8.callLogs['2027-01-02'].calls[0];
+    var en8Free = en8a.endSec - 86400;
+    push('ENG 08', 'Multi-day run: no agent is on two calls at once across midnight', '2nd day answer >= ' + f(Math.max(0, en8Free), 0), f(en8b.answerSec, 0), '1e-6', en8b.answerSec >= en8Free - 1e-6);
+
+    var en9 = SC.buildPlan([{ date: '2027-01-04', openSec: 32400, closeSec: 37800, intervals: [{ startSec: 32400, calls: 30, aht: 240 }, { startSec: 34200, calls: 30, aht: 240 }, { startSec: 36000, calls: 30, aht: 240 }] }],
+      Object.assign({}, window.WFM_UI.state.settings, { productiveHours: 1.5, breaks: [{ name: 'Long', min: 60 }], useEligibleStarts: false }));
+    var en9Req = en9.roster.days[0].reqDailyHC;
+    var en9Warn = en9.roster.warnings.some(function (w) { return w.indexOf('no number of shifts covers') >= 0; });
+    push('ENG 09', 'Sizing never reports its search limit as the requirement, and warns', '<100 with warning', en9Req + (en9Warn ? ' with warning' : ' no warning'), 'rule', en9Req < 100 && en9Warn);
 
     return out;
   }
