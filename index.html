@@ -12090,7 +12090,8 @@
     push('ENG 08', 'Multi-day run: no agent is on two calls at once across midnight', '2nd day answer >= ' + f(Math.max(0, en8Free), 0), f(en8b.answerSec, 0), '1e-6', en8b.answerSec >= en8Free - 1e-6);
 
     var en9 = SC.buildPlan([{ date: '2027-01-04', openSec: 32400, closeSec: 37800, intervals: [{ startSec: 32400, calls: 30, aht: 240 }, { startSec: 34200, calls: 30, aht: 240 }, { startSec: 36000, calls: 30, aht: 240 }] }],
-      Object.assign({}, window.WFM_UI.state.settings, { productiveHours: 1.5, breaks: [{ name: 'Long', min: 60 }], useEligibleStarts: false }));
+      // fixed settings: the live ones (closed Mondays, minimum staffing, shrinkage) must not decide this result
+      Object.assign(window.WFM_UI.getDefaultSettings(), { productiveHours: 1.5, breaks: [{ name: 'Long', min: 60 }], useEligibleStarts: false }));
     var en9Req = en9.roster.days[0].reqDailyHC;
     var en9Warn = en9.roster.warnings.some(function (w) { return w.indexOf('no number of shifts covers') >= 0; });
     push('ENG 09', 'Sizing never reports its search limit as the requirement, and warns', '<100 with warning', en9Req + (en9Warn ? ' with warning' : ' no warning'), 'rule', en9Req < 100 && en9Warn);
