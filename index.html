@@ -9535,7 +9535,7 @@
         el('h2', { class: 'panel-title', text: 'Roster (' + a.ids.length + ' people)' + (stale ? ' — needs assigning again' : '') }),
         el('p', { class: 'panel-sub', id: 'roster-notes', text: notes.join(' ') })
       ])]),
-      lateShort ? el('div', { class: 'notice notice-warn', id: 'late-short', text: 'Not enough men: ' + lateShort + ' shift(s) outside female hours could not be filled. Those people start at another time instead.' }) : null,
+      lateShort ? el('div', { class: 'notice notice-warn', id: 'late-short', text: lateShort + ' shift(s) outside female hours could not be filled by men with the current rules. Those people start at another time instead.' }) : null,
       buildPagedTable({
         id: 'assigned-roster',
         headers: [{ label: 'Agent ID' }].concat(extra.map(function (x) { return { label: x.label }; }), [{ label: 'Work / Off', cls: 'right' }]).concat(a.dates.map(function (d) { return { label: d.slice(5) + (avg[d] ? ' Average' : '') }; })),
