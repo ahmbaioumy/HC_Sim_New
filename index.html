@@ -9563,6 +9563,21 @@
     ]);
   }
 
+  /* Total Shrink % (reporting only): a simple sum of the four daily losses, as fractions.
+   * Break % = configured break minutes / productive minutes per day. The plan itself never reads this. */
+  function totalShrinkParts(abs, shr, adh, settings) {
+    var breaks = Array.isArray(settings.breaks) ? settings.breaks : [settings.shortBreak1Min, settings.lunchMin, settings.shortBreak2Min];
+    var breakMin = breaks.reduce(function (n, b) { return n + Math.max(0, Number(b && b.min != null ? b.min : b) || 0); }, 0);
+    var prodMin = (Number(settings.productiveHours) || 0) * 60;
+    var brk = prodMin > 0 ? breakMin / prodMin : 0;
+    return { abs: abs, shr: shr, brk: brk, adh: 1 - adh, total: abs + shr + brk + (1 - adh) };
+  }
+  function totalShrinkTip(p) {
+    var pc = function (v) { return (v * 100).toFixed(1) + '%'; };
+    return 'Abs ' + pc(p.abs) + ' + Shrink excl. breaks ' + pc(p.shr) + ' + Break ' + pc(p.brk) + ' + Adherence loss (100 − Adh) ' + pc(p.adh) + ' = ' + pc(p.total) +
+      '. Simple sum for reporting. The plan applies each loss one after another, so do not use this figure to calculate HC.';
+  }
+
   /* =========================================================================
    * VIEW 05: DAILY PLANNER
    * ========================================================================= */
@@ -9636,6 +9651,9 @@
       var shrPctVal = Number(((cd.shrinkage != null ? cd.shrinkage : STATE.settings.shrinkage) * 100).toFixed(1));
       var adhPctVal = Number(((cd.adherence != null ? cd.adherence : STATE.settings.adherence) * 100).toFixed(1));
       var balanced = Math.abs(cd.hcBalanceDiff || 0) < 0.05;
+      var tShr = totalShrinkParts(cd.absenteeism != null ? cd.absenteeism : 0,
+        cd.shrinkage != null ? cd.shrinkage : STATE.settings.shrinkage,
+        cd.adherence != null ? cd.adherence : STATE.settings.adherence, STATE.settings);
       var reconTip = (cd.outHC > 0 ? (cd.outApplied
           ? cd.grossHC + ' (HC) − ' + cd.outHC + ' (Out of HC) = ' + cd.dayHC + ' (Net HC) · '
           : 'HC is auto-sized, so Out of HC does not apply · ') : '') +
@@ -9658,6 +9676,7 @@
         shrPctVal, Number(cd.shrinkHC.toFixed(2)),
         Number(cd.availHC.toFixed(2)),
         ov.adherence != null ? Number((ov.adherence * 100).toFixed(1)) : adhPctVal,
+        Number((tShr.total * 100).toFixed(1)),
         ov[tCol.key] != null ? Number((ov[tCol.key] * (tCol.scale || 1)).toFixed(1)) : tColDefault,
         bd.sl != null ? Number((bd.sl * 100).toFixed(2)) : '',
         cd.sl != null ? Number((cd.sl * 100).toFixed(2)) : '',
@@ -9671,6 +9690,8 @@
 
       var schedTd = el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : String(cd.dailySchedHC) });
       attachTip(schedTd, reconTip);
+      var totShrTd = el('td', { class: 'num right', text: (tShr.total * 100).toFixed(1) + '%' });
+      attachTip(totShrTd, totalShrinkTip(tShr));
       var netTd = el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : String(cd.dayHC) });
       attachTip(netTd, reconTip);
       var availTd = el('td', { class: 'num right ' + (balanced ? '' : 'st-miss'), text: cd.hcBlocked ? 'BLOCKED' : cd.availHC.toFixed(1) });
@@ -9690,6 +9711,7 @@
         el('td', { class: 'num right muted', text: cd.shrinkHC.toFixed(1) }),
         availTd,
         el('td', null, [mkInp('adherence', 100, adhPctVal, 10, 100, 0.5)]),
+        totShrTd,
         el('td', null, [mkInp(tCol.key, tCol.scale, tColDefault, tCol.min, tCol.max, tCol.step)]),
         el('td', { class: 'num right muted', text: fmtPct(bd.sl) }),
         el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : fmtPct(cd.sl) }),
@@ -9737,14 +9759,14 @@
           { label: 'Abs %', cls: '' }, { label: 'Abs', cls: 'right' },
           { label: 'Shrinkage % excl. brk', cls: '' }, { label: 'Shrink', cls: 'right' },
           { label: 'Avail', cls: 'right' },
-          { label: 'Adh %', cls: '' }, { label: tCol.label, cls: '' }, { label: 'Orig SL', cls: 'right' },
+          { label: 'Adh %', cls: '' }, { label: 'Total Shrink %', cls: 'right' }, { label: tCol.label, cls: '' }, { label: 'Orig SL', cls: 'right' },
           { label: 'Mod SL', cls: 'right' }, { label: 'Mod ASA', cls: 'right' },
           { label: 'Status', cls: 'right' },
           { label: 'SL', cls: 'right' }, { label: 'ASA', cls: 'right' },
           { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
           { label: '', cls: '' }
         ],
-        exportHeaders: ['Date', 'Vol', 'HC', 'Out_of_HC', 'Net_HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', tCol.exp, 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
+        exportHeaders: ['Date', 'Vol', 'HC', 'Out_of_HC', 'Net_HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', 'Total_Shrink_Pct', tCol.exp, 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
         rowNodes: pRowNodes,
         exportRows: pExportRows,
         exportName: 'queuelab-daily-planner',
@@ -11197,7 +11219,7 @@
     return { whileTyping: seen.join('|'), committed: shown };
   }
 
-  window.WFM_UI = { buildResultsCSV: buildResultsCSV, resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { totalShrinkParts: totalShrinkParts, totalShrinkTip: totalShrinkTip, renderPlanner: renderPlanner, buildResultsCSV: buildResultsCSV, resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -12521,6 +12543,24 @@
       var ovp = SC.buildPlan(ovDays, set());
       var v8 = [blank0.roster.signature === blank5.roster.signature, wk.roster.rosterHC, ovp.evalRes.days[0].grossHC, ovp.evalRes.days[0].dayHC].join();
       push('OUT 08', 'Blank HC ignores Out of HC; weekly and Daily Planner HC are gross figures', 'true,35,50,42', v8, 'exact', v8 === 'true,35,50,42');
+    })();
+
+    // ---- SHR 01-03: Total Shrink % (display only) ----
+    (function () {
+      var UI = window.WFM_UI;
+      var s = UI.getDefaultSettings();
+      s.breaks = [{ name: 'Break', min: 60 }]; s.productiveHours = 7.5;
+      var p = UI.totalShrinkParts(0.05, 0.12, 0.9, s);
+      var v1 = [(p.abs * 100).toFixed(1), (p.shr * 100).toFixed(1), (p.brk * 100).toFixed(1), (p.adh * 100).toFixed(1), (p.total * 100).toFixed(1)].join(' ');
+      push('SHR 01', 'Total Shrink % = Abs + Shrink + Break + (100 - Adherence)', '5.0 12.0 13.3 10.0 40.3', v1, 'exact', v1 === '5.0 12.0 13.3 10.0 40.3');
+
+      var tot = function (a, sh, ad) { return (UI.totalShrinkParts(a, sh, ad, s).total * 100).toFixed(1); };
+      var v2 = [tot(0.08, 0.12, 0.9), tot(0.05, 0.2, 0.9), tot(0.05, 0.12, 0.95)].join(' ');
+      push('SHR 02', 'Total Shrink % follows Abs, Shrink and Adherence', '43.3 48.3 35.3', v2, 'exact', v2 === '43.3 48.3 35.3');
+
+      var tip = UI.totalShrinkTip(p);
+      var v3 = ['Abs 5.0%', 'Shrink excl. breaks 12.0%', 'Break 13.3%', '(100 − Adh) 10.0%', '= 40.3%', 'Simple sum for reporting. The plan applies each loss one after another, so do not use this figure to calculate HC.'].every(function (t) { return tip.indexOf(t) >= 0; });
+      push('SHR 03', 'The tooltip lists the four parts and says not to calculate HC from the sum', 'true', String(v3), 'exact', v3);
     })();
 
     return out;
