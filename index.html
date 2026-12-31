@@ -6292,7 +6292,7 @@
   function teamTotal(list) { return list.reduce(function (n, t) { return n + t.male + t.female; }, 0); }
   /* Where the people come from: the names file, else the team list when Teams is ticked, else nowhere (codes) */
   function peopleSource(rules) {
-    if (rules.names && rules.names.length) return 'names';
+    if (rules.teams.names && rules.teams.names.length) return 'names';
     return rules.teams && rules.teams.on && teamTotal(rules.teams.list) > 0 ? 'teams' : null;
   }
   function dayHC(d, key, settings) {
@@ -6312,7 +6312,7 @@
   function hcInputs(dayInputs, settings, rules) {
     var source = peopleSource(rules);
     if (!source || !dayInputs.length) return { inputs: dayInputs, info: null };
-    var total = source === 'names' ? rules.names.length : teamTotal(rules.teams.list);
+    var total = source === 'names' ? rules.teams.names.length : teamTotal(rules.teams.list);
     var given = dayInputs.map(function (d) { return dayHC(d, 'hc', settings); });
     var outs = dayInputs.map(function (d) { return dayHC(d, 'out', settings); });
     var known = given.filter(function (v) { return v !== null; });
@@ -6351,7 +6351,7 @@
     var list = (rules.teams && rules.teams.list) || [];
     if (source === 'names') {
       var sizes = [], byTeam = {};
-      rules.names.forEach(function (p) {
+      rules.teams.names.forEach(function (p) {
         used[' ' + p.id] = true;
         if (byTeam[' ' + p.team] === undefined) { byTeam[' ' + p.team] = sizes.length; sizes.push({ name: p.team, n: 0 }); }
         sizes[byTeam[' ' + p.team]].n++;
@@ -6615,10 +6615,10 @@
       return { name: str(t && t.name), male: count(t && t.male), female: count(t && t.female) };
     }).filter(function (t) { var k = ' ' + t.name.toLowerCase(); return t.name && !seen[k] && (seen[k] = true); });
     var ids = {};
-    var names = (Array.isArray(src.names) ? src.names : []).slice(0, MAX_PEOPLE).map(function (p) {
+    var names = (src.teams && Array.isArray(src.teams.names) ? src.teams.names : []).slice(0, MAX_PEOPLE).map(function (p) {
       return { id: str(p && p.id), name: str(p && p.name, 120), gender: p && (p.gender === 'F' || p.gender === 'M') ? p.gender : 'U', team: str(p && p.team) };
     }).filter(function (p) { return p.id && p.team && !ids[' ' + p.id] && (ids[' ' + p.id] = true); });
-    var w = src.lastWeek, last = null;
+    var w = src.teams && src.teams.lastWeek, last = null;
     var okCell = function (c) { return c === null || c === 'out' || (Array.isArray(c) && c.length === 2 && isFinite(c[0]) && isFinite(c[1])); };
     if (w && Array.isArray(w.dates) && Array.isArray(w.ids) && Array.isArray(w.cells) && w.cells.length === w.ids.length && w.ids.length &&
         w.dates.every(function (d) { return typeof d === 'string' && readDate(d) === d; }) && w.ids.every(function (i) { return typeof i === 'string'; }) &&
@@ -7783,7 +7783,7 @@
     var list = rosterPeople(rules, people);
     var femaleOn = rules.femaleWindow.on;
     days.forEach(function (d) { d.legalF = femaleOn ? d.legal.filter(function (s) { return femaleOk(rules, s, d.dur); }) : d.legal; });
-    var past = history(rules.lastWeek, p.period.dates[0], list.map(function (x) { return x.id; }));
+    var past = history(rules.teams.lastWeek, p.period.dates[0], list.map(function (x) { return x.id; }));
     var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
     var crew = list.map(function (x, k) {
       var me = { female: femaleOn && x.gender === 'F', run: Math.min(past.people[k].run, limit), lo: past.people[k].end === null ? -Infinity : past.people[k].end + rest };
@@ -9026,7 +9026,7 @@
     if (out.ramadan.from && out.ramadan.to && out.ramadan.to < out.ramadan.from) out.ramadan.to = out.ramadan.from;
     // Team list, names file and last week's roster
     var people = R.cleanPeople(src);
-    out.teams.list = people.teams; out.names = people.names; out.lastWeek = people.lastWeek;
+    out.teams.list = people.teams; out.teams.names = people.names; out.teams.lastWeek = people.lastWeek;
     return out;
   }
   function getDefaultRosterRules() { return sanitizeRosterRules(null); }
@@ -11109,8 +11109,8 @@
     var next = rulesCopy();
     STATE.pendingPeople = null;
     if (p.kind === 'teams') next.teams.list = p.res.teams;
-    else if (p.kind === 'names') next.names = p.res.people;
-    else next.lastWeek = p.res.data;
+    else if (p.kind === 'names') next.teams.names = p.res.people;
+    else next.teams.lastWeek = p.res.data;
     commitRules(next, 'The ' + PEOPLE_FILES[p.kind].title + ' was loaded');
   }
   /* What the upload would do, before it is used */
@@ -11170,7 +11170,7 @@
     ].concat(extra || [], [input]));
   }
   function buildTeamEditor() {
-    var on = STATE.rosterRules.enabled, list = STATE.rosterRules.teams.list, named = STATE.rosterRules.names.length > 0;
+    var on = STATE.rosterRules.enabled, list = STATE.rosterRules.teams.list, named = STATE.rosterRules.teams.names.length > 0;
     var save = function (change, focusId) { var next = rulesCopy(); change(next.teams.list); commitRules(next, 'Team list changed', focusId); };
     var count = function (i, key) {
       return el('input', { type: 'number', min: 0, max: 2000, step: 1, style: 'width:80px', id: 'team-' + i + '-' + key, 'aria-label': key === 'male' ? 'Males' : 'Females',
@@ -11210,26 +11210,26 @@
   }
   function femaleSummary() {
     var r = STATE.rosterRules;
-    if (r.names.length) {
-      var f = r.names.filter(function (p) { return p.gender === 'F'; }).length, u = r.names.filter(function (p) { return p.gender === 'U'; }).length;
-      return f + ' of ' + r.names.length + ' people are female (names file). Unknown gender, counted as male: ' + u + '.';
+    if (r.teams.names.length) {
+      var f = r.teams.names.filter(function (p) { return p.gender === 'F'; }).length, u = r.teams.names.filter(function (p) { return p.gender === 'U'; }).length;
+      return f + ' of ' + r.teams.names.length + ' people are female (names file). Unknown gender, counted as male: ' + u + '.';
     }
     var n = r.teams.list.reduce(function (a, t) { return a + t.female; }, 0);
     return n ? n + ' female (from the team list).' : 'No team list or names file says who is female, so everyone is male.';
   }
   function buildPeopleFiles() {
-    var on = STATE.rosterRules.enabled, r = STATE.rosterRules, w = r.lastWeek;
+    var on = STATE.rosterRules.enabled, r = STATE.rosterRules, w = r.teams.lastWeek;
     var remove = function (key, empty, what) {
       return el('button', { type: 'button', class: 'btn btn-sm btn-ghost', id: key + '-remove', disabled: !on, onclick: function () {
-        var next = rulesCopy(); next[key] = empty; STATE.pendingPeople = null; commitRules(next, what + ' removed');
+        var next = rulesCopy(); next.teams[key] = empty; STATE.pendingPeople = null; commitRules(next, what + ' removed');
       } }, ['Remove']);
     };
     return el('div', { style: on ? '' : 'opacity:.5' }, [
       el('div', { style: 'margin:0 0 10px' }, [
         el('div', { text: 'Names file (optional)' }),
         el('div', { class: 'muted', style: 'font-size:12px', text: 'ID, name, gender, team. It replaces the team counts and the codes. It stays on this computer (and in your saved config).' }),
-        r.names.length ? el('div', { id: 'names-loaded', text: r.names.length + ' names loaded.' }) : null,
-        uploadButtons('names', 'Upload names CSV', r.names.length ? [remove('names', [], 'Names file')] : []),
+        r.teams.names.length ? el('div', { id: 'names-loaded', text: r.teams.names.length + ' names loaded.' }) : null,
+        uploadButtons('names', 'Upload names CSV', r.teams.names.length ? [remove('names', [], 'Names file')] : []),
         buildPreview('names')
       ]),
       el('div', { style: 'margin:0 0 10px' }, [
@@ -13427,7 +13427,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, SW 01–07, BUS, AS 01–07, VBA 01–12)' }),
+          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, SW 01–07, BUS, AS 01–07, PP 01–09, VBA 01–12)' }),
           el('p', { class: 'panel-sub', text: 'Every test executes live kernel, DES, roster, scheduler, and VBA reference port functions. No hardcoded results.' })
         ]),
         el('button', { class: 'btn btn-primary btn-sm', onclick: function () {
@@ -15192,6 +15192,79 @@
         } finally {
           Object.assign(st, keep);
         }
+      });
+
+      // ---- PP: people (female hours, team list, names file, last week's roster) ----
+      var tl = function (a) { return a.map(function (x, i) { return { name: 'T' + (i + 1), male: x[0], female: x[1] }; }); };
+      var teamRules = function (list, more) { return rules(Object.assign({ teams: { on: true, list: tl(list) } }, more)); };
+      var female = { femaleWindow: { on: true } };
+      yes('PP 01', 'HC: blank uses the team total; more HC adds men to the smallest team; more listed than HC raises HC', function () {
+        var r = teamRules([[4, 2], [2, 1]]);
+        var count = function (hc) {
+          var i = R.hcInputs(days(hc), set, r).info, p = R.rosterPeople(r, i.hc);
+          var size = function (t) { return p.filter(function (x) { return x.team === t; }).length; };
+          return [i.hc, size('T1'), size('T2'), p.filter(function (x) { return x.gender === 'F'; }).length].join();
+        };
+        return count(null) === '9,6,3,3' && count(13) === '13,7,6,3' && count(5) === '9,6,3,3';
+      });
+      yes('PP 02', 'With teams, HC and Out of HC are the same every day (closed days too), and changed days are reported', function () {
+        var d = days(10, [4, 5, 6, 7, 8, 9, 10]);
+        d[1].override = { hc: 12, outHc: 2 };
+        var s = Object.assign({}, set, { businessDays: [true, true, true, true, true, false, true] });
+        var x = R.hcInputs(d, s, teamRules([[8, 2]])), b = R.buildBusinessSchedule(d, s, teamRules([[8, 2]]));
+        return x.info.hc === 12 && x.info.out === 2 && x.info.outDiffers.length === 6 && b.days.every(function (y) { return y.net === 10; }) && d[0].override.hc === undefined;
+      });
+      yes('PP 03', 'Female hours: women stay inside them, the business schedule asks only for as many other shifts as there are men, heads unchanged', function () {
+        var d = days(20), r = teamRules([[6, 14]], female), plain = teamRules([[6, 14]]);
+        var a = run(d, set, r), before = R.buildBusinessSchedule(d, set, plain);
+        var outside = function (x) { return x.startSec < 25200 || x.startSec + 28800 > 79200; };
+        var women = a.assigned.genders.every(function (g, k) {
+          return g !== 'F' || a.assigned.cells.every(function (row) { var c = row[k]; return !c || c === 'out' || !outside(c); });
+        });
+        var capped = a.built.roster.days.every(function (x, i) {
+          return x.agents.length === before.roster.days[i].agents.length && x.agents.filter(outside).length <= Math.floor(x.agents.length * 6 / 20);
+        });
+        return women && capped && a.assigned.females === 14 && broken(a.assigned, set, r).length === 0;
+      });
+      yes('PP 04', 'Names file: IDs stay text, Arabic and ; and quoted commas are read, unknown gender counts as male', function () {
+        var p = R.parseNames('\uFEFFID;Name;Gender;Team\r\n007;"\u0633\u0627\u0631\u0629, A";F;T1\r\n008;B;;t1\r\n');
+        return p.errors.length === 0 && p.unknown === 1 && p.people[0].id === '007' && p.people[0].name === '\u0633\u0627\u0631\u0629, A' && p.people[1].team === 'T1';
+      });
+      yes('PP 05', 'Bad team and names files are refused with the row number', function () {
+        var n = R.parseNames('ID,Name,Gender,Team\n1,a,F,T\n1,b,M,T\n,c,M,T\n').errors.join(' ');
+        var t = R.parseTeams('Team,Males,Females\nA,1,x\nA,,2\n').errors.join(' ');
+        return /Row 3: ID 1 is already/.test(n) && /Row 4: ID is blank/.test(n) && /Row 2: Females/.test(t) && /Row 3: team "A"/.test(t) && /Row 3: Males is blank/.test(t);
+      });
+      var lastCsv = function (ids, cells) {
+        return 'Agent_ID,Work_Days,Off_Days,2026-12-29,2026-12-30,2026-12-31,2027-01-01,2027-01-02,2027-01-03\r\n' + ids.map(function (id) { return id + ',0,0,' + cells; }).join('\r\n');
+      };
+      yes('PP 06', 'Last week’s roster: days in a row and rest carry over the start of the period', function () {
+        var p = R.parseLastWeek(lastCsv(['A001', 'A002', 'ZZ1'], '07:00–15:00,07:00–15:00,07:00–15:00,07:00–15:00,07:00–15:00,22:00–06:00'));
+        var r = rules({}); r.teams.lastWeek = p.data;
+        var a = run(days(6), set, r).assigned;
+        var h = R.history(p.data, '2027-01-04', a.ids);
+        var ok = [0, 1].every(function (k) {
+          return a.cells[0][k] === null || a.cells[0][k].startSec >= 57600;
+        });
+        return ok && h.people[0].run === 6 && h.people[0].end === 21600 && a.cells[0][0] === null && a.cells[0][1] === null && h.matched === 2 && /ZZ1/.test(h.notes.join(' '));
+      });
+      yes('PP 07', 'Female hours that leave no start are refused in plain words', function () {
+        var a = run(days(5), set, teamRules([[2, 3]], { femaleWindow: { on: true, start: '10:00', end: '12:00' } }));
+        return !a.assigned && /female hours 10:00-12:00/.test(a.error);
+      });
+      yes('PP 08', 'Missing and overlapping days in last week’s roster are reported', function () {
+        var p = R.parseLastWeek('Agent_ID,2026-12-31,2027-01-02,2027-01-04\nA001,OFF,07:00–15:00,OFF\n');
+        var t = R.history(p.data, '2027-01-04', ['A001', 'A002']).notes.join(' ');
+        return /inside this period/.test(t) && /ends on 2027-01-02/.test(t) && /2027-01-01/.test(t) && /no last week/.test(t);
+      });
+      yes('PP 09', 'Config keeps the lists; an older file has none; broken entries are dropped', function () {
+        var r = teamRules([[1, 1]], female);
+        r.teams.names = [{ id: '01', name: 'x', gender: 'F', team: 'T' }];
+        r.teams.lastWeek = { dates: ['2027-01-03'], ids: ['01'], cells: [[[25200, 54000]]] };
+        var back = UI.sanitizeRosterRules(JSON.parse(JSON.stringify(r))), old = rules({});
+        var bad = UI.sanitizeRosterRules({ teams: { on: true, list: [{ name: '' }, null], names: [{ id: '' }, 5], lastWeek: { dates: ['x'], ids: [], cells: [] } } });
+        return R.stable(back) === R.stable(r) && old.teams.names.length === 0 && old.teams.lastWeek === null && old.teams.list.length === 0 &&
+          bad.teams.names.length === 0 && bad.teams.list.length === 0 && bad.teams.lastWeek === null;
       });
     })();
 
