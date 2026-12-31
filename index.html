@@ -6284,6 +6284,348 @@
   }
   function copy(v) { return JSON.parse(JSON.stringify(v)); }
 
+  /* =========================================================================
+   * PEOPLE: team list, names file, female hours and last week's roster.
+   * Used only with the switch on. Nothing here leaves the page.
+   * ========================================================================= */
+  var MAX_PEOPLE = 2000;
+  function teamTotal(list) { return list.reduce(function (n, t) { return n + t.male + t.female; }, 0); }
+  /* Where the people come from: the names file, else the team list when Teams is ticked, else nowhere (codes) */
+  function peopleSource(rules) {
+    if (rules.names && rules.names.length) return 'names';
+    return rules.teams && rules.teams.on && teamTotal(rules.teams.list) > 0 ? 'teams' : null;
+  }
+  function dayHC(d, key, settings) {
+    var ov = d.override || {};
+    if (key === 'hc') {
+      if (ov.hc != null) return Math.max(0, Math.floor(Number(ov.hc)));
+      if (settings.weeklyRosterHCOverride > 0) return Math.floor(settings.weeklyRosterHCOverride);
+    } else if (ov.outHc != null) return Math.max(0, Math.floor(Number(ov.outHc)));
+    var seen = (d.intervals || []).reduce(function (m, iv) {
+      var v = key === 'hc' ? iv.hc : iv.outHc;
+      return v == null || v === '' || !isFinite(Number(v)) ? m : Math.max(m === null ? 0 : m, Math.floor(Number(v)));
+    }, null);
+    return key === 'hc' ? seen : (seen || 0);
+  }
+  /* HC rules (teams or names file): one HC and one Out of HC for the whole period, never fewer than the listed people.
+   * Returns the days to plan with, and what was changed and why. Without those lists the days are returned as they are. */
+  function hcInputs(dayInputs, settings, rules) {
+    var source = peopleSource(rules);
+    if (!source || !dayInputs.length) return { inputs: dayInputs, info: null };
+    var total = source === 'names' ? rules.names.length : teamTotal(rules.teams.list);
+    var given = dayInputs.map(function (d) { return dayHC(d, 'hc', settings); });
+    var outs = dayInputs.map(function (d) { return dayHC(d, 'out', settings); });
+    var known = given.filter(function (v) { return v !== null; });
+    var top = known.length ? Math.max.apply(null, known) : 0;
+    var hc = Math.max(total, top), out = Math.min(hc, Math.max.apply(null, outs));
+    var dates = function (f) { return dayInputs.filter(function (d, i) { return f(i); }).map(function (d) { return d.date; }); };
+    var info = { source: source, total: total, hc: hc, out: out, fileHC: known.length ? top : null, extras: hc - total,
+      hcDiffers: known.length && Math.min.apply(null, known) !== top ? dates(function (i) { return given[i] !== null && given[i] !== top; }) : [],
+      outDiffers: dates(function (i) { return outs[i] !== out; }) };
+    return { info: info, inputs: dayInputs.map(function (d) { return Object.assign({}, d, { override: Object.assign({}, d.override, { hc: hc, outHc: out }) }); }) };
+  }
+  function shortDates(list) { return list.slice(0, 4).join(', ') + (list.length > 4 ? ' and ' + (list.length - 4) + ' more' : ''); }
+  function hcText(info) {
+    if (!info) return [];
+    var what = info.source === 'names' ? 'the names file' : 'the team list';
+    var out = [];
+    if (info.fileHC === null) out.push('HC used: ' + info.hc + ' every day. The workload file has no HC, so ' + what + ' (' + info.total + ' people) is used.');
+    else if (info.total > info.fileHC) out.push('Warning: HC in your data is ' + info.fileHC + ' but ' + what + ' has ' + info.total + ' people. All of them are scheduled, so HC used is ' + info.hc + '.');
+    else out.push('HC used: ' + info.hc + ' every day (' + what + ' has ' + info.total + ').');
+    if (info.extras > 0) out.push(info.extras + ' more than listed: added as male with a code' + (info.source === 'teams' ? ', smallest team first.' : ', to the smallest team first.'));
+    if (info.hcDiffers.length) out.push('HC must be the same every day here, so the highest is used. Lower on: ' + shortDates(info.hcDiffers) + '.');
+    if (info.outDiffers.length) out.push('Out of HC must be the same every day here, so the highest (' + info.out + ') is used. Different on: ' + shortDates(info.outDiffers) + '.');
+    return out;
+  }
+
+  /* Merges groups so that any first part of the result holds about the same share of each group */
+  function evenOrder(groups) {
+    var all = [];
+    groups.forEach(function (g, k) { g.forEach(function (p, i) { all.push({ p: p, at: (i + 0.5) / g.length, k: k }); }); });
+    return all.sort(function (a, b) { return a.at - b.at || a.k - b.k; }).map(function (x) { return x.p; });
+  }
+  /* `n` people in roster order. The last ones are the ones Out of HC. */
+  function rosterPeople(rules, n) {
+    var source = peopleSource(rules), used = {}, out = [], next = 0;
+    var fresh = function () { var id; do { id = code(next++); } while (used[' ' + id]); return id; };
+    var list = (rules.teams && rules.teams.list) || [];
+    if (source === 'names') {
+      var sizes = [], byTeam = {};
+      rules.names.forEach(function (p) {
+        used[' ' + p.id] = true;
+        if (byTeam[' ' + p.team] === undefined) { byTeam[' ' + p.team] = sizes.length; sizes.push({ name: p.team, n: 0 }); }
+        sizes[byTeam[' ' + p.team]].n++;
+        out.push({ id: p.id, name: p.name, gender: p.gender === 'F' ? 'F' : 'M', team: p.team });
+      });
+      while (out.length < n) {
+        var t = smallest(sizes, function (x) { return x.n; });
+        t.n++;
+        out.push({ id: fresh(), name: '', gender: 'M', team: t.name });
+      }
+      return out;
+    }
+    if (source === 'teams') {
+      var teams = list.map(function (t) {
+        var males = [], females = [];
+        for (var i = 0; i < t.male; i++) males.push({ id: fresh(), name: '', gender: 'M', team: t.name });
+        for (i = 0; i < t.female; i++) females.push({ id: fresh(), name: '', gender: 'F', team: t.name });
+        return { name: t.name, males: males, females: females };
+      });
+      for (var have = teamTotal(list); have < n; have++) {
+        var s = smallest(teams, function (x) { return x.males.length + x.females.length; });
+        s.males.push({ id: fresh(), name: '', gender: 'M', team: s.name });
+      }
+      var groups = [];
+      teams.forEach(function (t) { groups.push(t.males, t.females); });
+      return evenOrder(groups.filter(function (g) { return g.length; }));
+    }
+    // No names file and Teams not ticked: the team list only says how many are female
+    var f = Math.min(n, list.reduce(function (m, t) { return m + t.female; }, 0));
+    var males = [], females = [];
+    for (var i = 0; i < n - f; i++) males.push({ gender: 'M' });
+    for (i = 0; i < f; i++) females.push({ gender: 'F' });
+    return evenOrder([males, females]).map(function (p) { return { id: fresh(), name: '', gender: p.gender, team: '' }; });
+  }
+  function smallest(list, size) { return list.reduce(function (a, b) { return size(b) < size(a) ? b : a; }); }
+  /* Female working hours: the whole shift inside them */
+  function femaleOk(rules, s, dur) { return s >= toSec(rules.femaleWindow.start) && s + dur <= toSec(rules.femaleWindow.end); }
+
+  /* ---- CSV files ---- */
+  /* Rows with their line numbers. Separator , ; or tab, quotes, BOM. */
+  function readCsv(text) {
+    text = String(text || '').replace(/^\uFEFF/, '');
+    if (!text.trim()) return { error: 'The file is empty.' };
+    if (/\u0000/.test(text) || /^PK\u0003/.test(text)) return { error: 'This is not a CSV file. In Excel use Save As, CSV UTF-8.' };
+    if (text.indexOf('\uFFFD') >= 0) return { error: 'Some letters cannot be read. In Excel use Save As, CSV UTF-8.' };
+    if (text.length > 3e6) return { error: 'The file is too large.' };
+    var line = 1, sep = null;
+    var m = /^sep=(.)\r?\n/i.exec(text);
+    if (m) { sep = m[1]; text = text.slice(m[0].length); line = 2; }
+    if (!sep) {
+      var count = { ',': 0, ';': 0, '\t': 0 }, q = false;
+      for (var j = 0; j < text.length && (q || (text[j] !== '\n' && text[j] !== '\r')); j++) {
+        if (text[j] === '"') q = !q; else if (!q && count[text[j]] !== undefined) count[text[j]]++;
+      }
+      sep = count[';'] > count[','] ? ';' : count['\t'] > count[','] ? '\t' : ',';
+    }
+    var rows = [], row = [], cur = '', inQ = false, start = line;
+    var push = function () {
+      row.push(cur.trim()); cur = '';
+      if (row.some(function (x) { return x !== ''; })) rows.push({ n: start, cells: row });
+      row = [];
+    };
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (inQ) {
+        if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else inQ = false; }
+        else { cur += ch; if (ch === '\n') line++; }
+      } else if (ch === '"' && cur.trim() === '') { inQ = true; cur = ''; }
+      else if (ch === sep) { row.push(cur.trim()); cur = ''; }
+      else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        push(); line++; start = line;
+      } else cur += ch;
+    }
+    if (inQ) return { error: 'Row ' + start + ': a quote (") is opened and never closed.' };
+    push();
+    return rows.length ? { rows: rows } : { error: 'The file is empty.' };
+  }
+  function columns(header, spec) {
+    var norm = header.map(function (h) { return h.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ''); });
+    var at = {}, missing = [];
+    Object.keys(spec).forEach(function (k) {
+      at[k] = -1;
+      for (var i = 0; i < norm.length && at[k] < 0; i++) if (spec[k].names.indexOf(norm[i]) >= 0) at[k] = i;
+      if (at[k] < 0 && !spec[k].optional) missing.push(spec[k].label);
+    });
+    return { at: at, missing: missing };
+  }
+  /* Text we exported with a ' in front so Excel does not read it as a formula */
+  function plain(v) { return String(v == null ? '' : v).replace(/^'(?=\s*[=+\-@])/, ''); }
+  function failed(errors) { return { errors: errors }; }
+
+  function parseTeams(text) {
+    var csv = readCsv(text);
+    if (csv.error) return failed([csv.error]);
+    var c = columns(csv.rows[0].cells, { team: { label: 'Team', names: ['team', 'teamname'] }, male: { label: 'Males', names: ['males', 'male', 'm'] },
+      female: { label: 'Females', names: ['females', 'female', 'f'] } });
+    if (c.missing.length) return failed(['Row ' + csv.rows[0].n + ': missing column ' + c.missing.join(', ') + '. The first row must be: Team,Males,Females.']);
+    var errors = [], teams = [], seen = {};
+    csv.rows.slice(1).forEach(function (r) {
+      var name = plain(r.cells[c.at.team]).trim(), at = 'Row ' + r.n + ': ';
+      var num = function (i, label) {
+        var v = String(r.cells[i] == null ? '' : r.cells[i]).trim();
+        if (v === '') { errors.push(at + label + ' is blank. Put 0 if none.'); return 0; }
+        if (!/^\d{1,4}$/.test(v)) { errors.push(at + label + ' must be a whole number, 0 or more (found "' + v.slice(0, 20) + '").'); return 0; }
+        return Number(v);
+      };
+      if (!name) errors.push(at + 'team name is blank.');
+      else if (seen[' ' + name.toLowerCase()]) errors.push(at + 'team "' + name + '" is already on row ' + seen[' ' + name.toLowerCase()] + '.');
+      else seen[' ' + name.toLowerCase()] = r.n;
+      var t = { name: name, male: num(c.at.male, 'Males'), female: num(c.at.female, 'Females') };
+      var all = r.cells.slice(c.at.male, c.at.male + 1).concat(r.cells.slice(c.at.female, c.at.female + 1));
+      if (all.join('').trim() !== '' && t.male + t.female === 0 && all.every(function (v) { return /^0+$/.test(v); })) errors.push(at + 'the team has no people.');
+      teams.push(t);
+    });
+    if (!teams.length) errors.push('No team rows under the header.');
+    if (teamTotal(teams) > MAX_PEOPLE) errors.push('More than ' + MAX_PEOPLE + ' people.');
+    return errors.length ? failed(errors) : { errors: [], teams: teams };
+  }
+
+  var GENDERS = { m: 'M', male: 'M', man: 'M', f: 'F', female: 'F', woman: 'F', 'ذكر': 'M', 'أنثى': 'F', 'انثى': 'F' };
+  function parseNames(text) {
+    var csv = readCsv(text);
+    if (csv.error) return failed([csv.error]);
+    var c = columns(csv.rows[0].cells, { id: { label: 'ID', names: ['id', 'agentid', 'staffid', 'employeeid'] }, name: { label: 'Name', names: ['name', 'agentname', 'fullname'] },
+      gender: { label: 'Gender', names: ['gender', 'sex', 'mf'] }, team: { label: 'Team', names: ['team', 'teamname'] } });
+    if (c.missing.length) return failed(['Row ' + csv.rows[0].n + ': missing column ' + c.missing.join(', ') + '. The first row must be: ID,Name,Gender,Team.']);
+    var errors = [], people = [], seen = {}, unknown = 0, teams = {};
+    csv.rows.slice(1).forEach(function (r) {
+      var get = function (k) { return plain(r.cells[c.at[k]]).trim(); };
+      var id = get('id'), name = get('name'), team = get('team'), g = GENDERS[get('gender').toLowerCase()], at = 'Row ' + r.n + ': ';
+      if (!id) errors.push(at + 'ID is blank.');
+      else if (seen[' ' + id]) errors.push(at + 'ID ' + id + ' is already on row ' + seen[' ' + id] + '.');
+      else seen[' ' + id] = r.n;
+      if (!name) errors.push(at + 'name is blank.');
+      if (!team) errors.push(at + 'team is blank. Everyone needs a team.');
+      else { var key = ' ' + team.toLowerCase(); if (!teams[key]) teams[key] = team; team = teams[key]; }
+      if (!g) unknown++;
+      people.push({ id: id, name: name, gender: g || 'U', team: team });
+    });
+    if (!people.length) errors.push('No people under the header.');
+    if (people.length > MAX_PEOPLE) errors.push('More than ' + MAX_PEOPLE + ' people.');
+    return errors.length ? failed(errors) : { errors: [], people: people, unknown: unknown };
+  }
+
+  function readDate(v) {
+    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(v), y, mo, d;
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else {
+      m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v); // day/month/year
+      if (!m) return null;
+      y = +m[3]; mo = +m[2]; d = +m[1];
+    }
+    var t = new Date(Date.UTC(y, mo - 1, d));
+    return t.getUTCMonth() === mo - 1 && t.getUTCDate() === d ? t.toISOString().slice(0, 10) : null;
+  }
+  function readShift(a, b) {
+    var x = toSec(String(a).trim()), y = toSec(String(b).trim());
+    return x === null || y === null ? undefined : [x, y <= x ? y + DAY : y];
+  }
+  /* A roster cell as the app writes it: "07:00–15:00", "OFF" or "Out of HC" */
+  function readCell(v) {
+    v = String(v == null ? '' : v).trim();
+    if (/^off$/i.test(v)) return null;
+    if (/^out of hc$/i.test(v)) return 'out';
+    var m = /^(\d{1,2}:\d{2})\s*(?:–|—|-|to|â€“)\s*(\d{1,2}:\d{2})$/.exec(v);
+    return m ? readShift(m[1], m[2]) : undefined;
+  }
+  /* The roster CSV the app exports: one row per person with a column per date (or one row per person and date) */
+  function parseLastWeek(text) {
+    var csv = readCsv(text);
+    if (csv.error) return failed([csv.error]);
+    var head = csv.rows[0].cells;
+    var c = columns(head, { id: { label: 'Agent_ID', names: ['agentid', 'id'] }, date: { label: 'Date', names: ['date'], optional: true },
+      from: { label: 'Shift_Start', names: ['shiftstart'], optional: true }, to: { label: 'Shift_End', names: ['shiftend'], optional: true } });
+    if (c.missing.length) return failed(['Row ' + csv.rows[0].n + ': no Agent_ID column. Use the roster CSV exported from Schedules.']);
+    var errors = [], byId = [], index = {}, dates = {};
+    var long = c.at.date >= 0 && c.at.from >= 0 && c.at.to >= 0;
+    var cols = [];
+    if (!long) head.forEach(function (h, i) {
+      var t = String(h).replace(/\s*average\s*$/i, '').trim(), d = readDate(t);
+      if (d) { if (dates[d]) errors.push('Row ' + csv.rows[0].n + ': date ' + d + ' is there twice.'); dates[d] = true; cols.push({ i: i, date: d }); }
+      else if (/^\d{1,4}[-\/.]\d{1,2}([-\/.]\d{1,4})?$/.test(t)) errors.push('Row ' + csv.rows[0].n + ': "' + t + '" is not a date (use 2027-01-31).');
+    });
+    if (!long && !cols.length) return failed(errors.concat(['Row ' + csv.rows[0].n + ': no date columns. Use the roster CSV exported from Schedules.']));
+    csv.rows.slice(1).forEach(function (r) {
+      var id = plain(r.cells[c.at.id]).trim(), at = 'Row ' + r.n + ': ';
+      if (!id) { errors.push(at + 'ID is blank.'); return; }
+      var k = index[' ' + id];
+      if (k === undefined) { k = index[' ' + id] = byId.length; byId.push({ id: id, row: r.n, cells: {} }); }
+      else if (!long) { errors.push(at + 'ID ' + id + ' is already on row ' + byId[k].row + '.'); return; }
+      var put = function (date, cell, shown) {
+        if (cell === undefined) errors.push(at + 'cannot read "' + String(shown).slice(0, 20) + '" for ' + date + ' (use 07:00–15:00, OFF or Out of HC).');
+        else byId[k].cells[date] = cell;
+      };
+      if (long) {
+        var d = readDate(String(r.cells[c.at.date] || '').trim()), a = String(r.cells[c.at.from] || ''), b = String(r.cells[c.at.to] || '');
+        if (!d) { errors.push(at + 'the date is blank or not a date.'); return; }
+        if (byId[k].cells[d] !== undefined) { errors.push(at + 'ID ' + id + ' already has ' + d + '.'); return; }
+        dates[d] = true;
+        put(d, /^off$/i.test(a) ? null : readShift(a, b), a + ' ' + b);
+      } else cols.forEach(function (x) { put(x.date, readCell(r.cells[x.i]), r.cells[x.i] || ''); });
+    });
+    if (!byId.length && !errors.length) errors.push('No roster rows under the header.');
+    if (byId.length > MAX_PEOPLE) errors.push('More than ' + MAX_PEOPLE + ' people.');
+    if (errors.length) return failed(errors.slice(0, 50));
+    var list = Object.keys(dates).sort().slice(-62);
+    return { errors: [], data: { dates: list, ids: byId.map(function (p) { return p.id; }),
+      cells: byId.map(function (p) { return list.map(function (d) { return p.cells[d] === undefined ? null : p.cells[d]; }); }) } };
+  }
+
+  /* What last week's roster gives each person on `first` (the first roster day): days worked in a row just before it
+   * and the end of the last shift, in seconds from 00:00 of `first` */
+  function history(data, first, ids) {
+    var out = { people: ids.map(function () { return { run: 0, end: null, nights: 0 }; }), notes: [], matched: 0 };
+    if (!data || !data.dates.length) {
+      out.notes.push('Everyone is taken as off before ' + first + ' (no last week’s roster).');
+      return out;
+    }
+    var start = dayNumber(first), rows = {}, known = {};
+    data.ids.forEach(function (id, k) { rows[' ' + id] = data.cells[k]; });
+    var before = data.dates.filter(function (d) { return d < first; });
+    var inside = data.dates.length - before.length;
+    if (inside) out.notes.push('Last week’s roster has ' + inside + ' day(s) inside this period. They are ignored.');
+    if (!before.length) {
+      out.notes.push('Last week’s roster has no day before ' + first + ', so it is not used. Everyone is taken as off before then.');
+      return out;
+    }
+    var at = {};
+    data.dates.forEach(function (d, i) { at[d] = i; });
+    var last = dayNumber(before[before.length - 1]), gaps = [];
+    for (var n = dayNumber(before[0]); n < start; n++) if (at[dayText(n)] === undefined) gaps.push(dayText(n));
+    if (last !== start - 1) out.notes.push('Last week’s roster ends on ' + dayText(last) + ', not ' + dayText(start - 1) + '.');
+    if (gaps.length) out.notes.push('No last-week data for ' + shortDates(gaps) + ': taken as off.');
+    var missing = [];
+    ids.forEach(function (id, k) {
+      known[' ' + id] = true;
+      var row = rows[' ' + id];
+      if (!row) { missing.push(id); return; }
+      out.matched++;
+      var p = out.people[k];
+      for (var n = start - 1; at[dayText(n)] !== undefined; n--) { var c = row[at[dayText(n)]]; if (!c || c === 'out') break; p.run++; }
+      for (n = start - 1; n >= dayNumber(before[0]); n--) {
+        var x = at[dayText(n)] === undefined ? null : row[at[dayText(n)]];
+        if (x && x !== 'out') { p.end = (n - start) * DAY + x[1]; break; }
+      }
+      before.forEach(function (d) { var c = row[at[d]]; if (c && c !== 'out' && c[0] < 5 * 3600) p.nights++; });
+    });
+    var unmatched = data.ids.filter(function (id) { return !known[' ' + id]; });
+    if (unmatched.length) out.notes.push(unmatched.length + ' ID(s) in last week’s roster are not in this roster: ' + shortDates(unmatched) + '.');
+    if (missing.length) out.notes.push(missing.length + ' people have no last week’s roster and are taken as off: ' + shortDates(missing) + '.');
+    return out;
+  }
+
+  /* Stored lists from a config file: anything not well formed is dropped */
+  function cleanPeople(src) {
+    var str = function (v, n) { return typeof v === 'string' ? v.trim().slice(0, n || 80) : ''; };
+    var count = function (v) { return typeof v === 'number' && isFinite(v) ? Math.max(0, Math.min(MAX_PEOPLE, Math.floor(v))) : 0; };
+    var seen = {};
+    var teams = (src.teams && Array.isArray(src.teams.list) ? src.teams.list : []).slice(0, 200).map(function (t) {
+      return { name: str(t && t.name), male: count(t && t.male), female: count(t && t.female) };
+    }).filter(function (t) { var k = ' ' + t.name.toLowerCase(); return t.name && !seen[k] && (seen[k] = true); });
+    var ids = {};
+    var names = (Array.isArray(src.names) ? src.names : []).slice(0, MAX_PEOPLE).map(function (p) {
+      return { id: str(p && p.id), name: str(p && p.name, 120), gender: p && (p.gender === 'F' || p.gender === 'M') ? p.gender : 'U', team: str(p && p.team) };
+    }).filter(function (p) { return p.id && p.team && !ids[' ' + p.id] && (ids[' ' + p.id] = true); });
+    var w = src.lastWeek, last = null;
+    var okCell = function (c) { return c === null || c === 'out' || (Array.isArray(c) && c.length === 2 && isFinite(c[0]) && isFinite(c[1])); };
+    if (w && Array.isArray(w.dates) && Array.isArray(w.ids) && Array.isArray(w.cells) && w.cells.length === w.ids.length && w.ids.length &&
+        w.dates.every(function (d) { return typeof d === 'string' && readDate(d) === d; }) && w.ids.every(function (i) { return typeof i === 'string'; }) &&
+        w.cells.every(function (r) { return Array.isArray(r) && r.length === w.dates.length && r.every(okCell); })) last = copy(w);
+    return { teams: teams, names: names, lastWeek: last };
+  }
+
   /* Why the business schedule cannot be used on this data ('' when it can) */
   function blockedReason(dayInputs, settings) {
     if (settings.hcMode === 'INTERVAL') return 'The business schedule needs one HC per day. In Settings, set HC mode to Daily pool. Until then the app works as with the switch off.';
@@ -6457,9 +6799,8 @@
 
   /* The app's builder is far too slow with a start every 15 minutes and many people. So it is given the half-hour
    * starts, and each shift may then move 15 minutes (breaks with it) where that covers the requirement better. */
-  function quarterMoves(agents, req, legal, openSec, ivSec, wrap) {
-    var nIv = req.length, cov = new Array(nIv).fill(0), ok = {};
-    legal.forEach(function (x) { ok[x] = true; });
+  function moveTools(req, openSec, ivSec, wrap) {
+    var nIv = req.length, cov = new Array(nIv).fill(0);
     var each = function (a, shift, sign, out) {
       var add = function (from, to, v) {
         for (var k = Math.floor((from + shift - openSec) / ivSec); openSec + k * ivSec < to + shift; k++) {
@@ -6471,24 +6812,78 @@
       add(a.startSec, a.endSec, sign);
       a.breaks.forEach(function (b) { add(b.start, b.end, -sign); });
     };
-    agents.forEach(function (a) { var d = {}; each(a, 0, 1, d); for (var k in d) cov[k] += d[k]; });
     var cost = function (k, v) { var x = req[k] - v; return x > 0 ? x * x : 0.001 * x * x; };
+    return {
+      add: function (a) { var d = {}; each(a, 0, 1, d); for (var k in d) cov[k] += d[k]; },
+      /* How much better the day gets if this shift moves by `step` seconds */
+      trial: function (a, step) {
+        var d = {}, g = 0;
+        each(a, 0, -1, d); each(a, step, 1, d);
+        for (var k in d) g += cost(+k, cov[k]) - cost(+k, cov[k] + d[k]);
+        return { gain: g, change: d };
+      },
+      move: function (a, step, change) {
+        for (var k in change) cov[k] += change[k];
+        a.startSec += step; a.endSec += step;
+        a.breaks.forEach(function (b) { b.start += step; b.end += step; });
+        if (a.spans) a.spans = [{ start: a.startSec, end: a.endSec }];
+      }
+    };
+  }
+  /* Female working hours: no more shifts outside them than there are men to work them. The extra ones move to the
+   * female-hours start that costs the least; the number of shifts stays the same. */
+  function limitOutside(agents, req, legal, inside, cap, openSec, ivSec, wrap) {
+    var targets = legal.filter(inside);
+    var over = agents.filter(function (a) { return !inside(a.startSec); });
+    if (!targets.length || over.length <= cap) return;
+    var t = moveTools(req, openSec, ivSec, wrap);
+    agents.forEach(t.add);
+    while (over.length > cap) {
+      var best = null, seen = {};
+      over.forEach(function (a, i) {
+        if (seen[a.startSec]) return;
+        seen[a.startSec] = true;
+        targets.forEach(function (s) {
+          var x = t.trial(a, s - a.startSec);
+          if (!best || x.gain > best.gain) best = { gain: x.gain, change: x.change, i: i, step: s - a.startSec };
+        });
+      });
+      t.move(over[best.i], best.step, best.change);
+      over.splice(best.i, 1);
+    }
+    // Then even out the shifts inside female hours
+    for (var pass = 0; pass < 2; pass++) {
+      var moved = false, tried = {};
+      agents.forEach(function (a) {
+        var key = a.startSec;
+        if (!inside(key) || tried[key]) return;
+        var top = null;
+        targets.forEach(function (s) {
+          if (s === a.startSec) return;
+          var x = t.trial(a, s - a.startSec);
+          if (x.gain > 1e-6 && (!top || x.gain > top.gain)) top = { gain: x.gain, change: x.change, step: s - a.startSec };
+        });
+        if (top) { t.move(a, top.step, top.change); moved = true; } else tried[key] = true;
+      });
+      if (!moved) break;
+    }
+  }
+
+  function quarterMoves(agents, req, legal, openSec, ivSec, wrap) {
+    var t = moveTools(req, openSec, ivSec, wrap), ok = {};
+    legal.forEach(function (x) { ok[x] = true; });
+    agents.forEach(t.add);
     for (var pass = 0; pass < 2; pass++) {
       var moved = false;
       agents.forEach(function (a) {
         var best = 0, gain = 1e-9, change = null;
         [-900, 900].forEach(function (step) {
           if (!ok[a.startSec + step]) return;
-          var d = {}, g = 0;
-          each(a, 0, -1, d); each(a, step, 1, d);
-          for (var k in d) g += cost(+k, cov[k]) - cost(+k, cov[k] + d[k]);
-          if (g > gain) { gain = g; best = step; change = d; }
+          var x = t.trial(a, step);
+          if (x.gain > gain) { gain = x.gain; best = step; change = x.change; }
         });
         if (!best) return;
-        for (var k in change) cov[k] += change[k];
-        a.startSec += best; a.endSec += best;
-        a.breaks.forEach(function (b) { b.start += best; b.end += best; });
-        if (a.spans) a.spans = [{ start: a.startSec, end: a.endSec }];
+        t.move(a, best, change);
         moved = true;
       });
       if (!moved) break;
@@ -6557,8 +6952,9 @@
   }
 
   /* Deterministic: the result depends only on the final numbers, settings and rules. */
-  function buildBusinessSchedule(dayInputs, settings, rules) {
+  function buildBusinessSchedule(rawInputs, settings, rules) {
     var SC = root.WFM_SCHED;
+    var people = hcInputs(rawInputs, settings, rules), dayInputs = people.inputs, fixedHC = people.info;
     var eff = effectiveSettings(settings, rules);
     var ivSec = eff.intervalSec > 0 ? eff.intervalSec : 1800;
     var base = basePlan(dayInputs, eff), br = base.roster;
@@ -6570,7 +6966,10 @@
     }
     var effFor = function (date) { return ramEff && ramadanOn(rules, date) ? ramEff : eff; };
     var offs = offsPerWeek(settings);
-    var up = uploadedDays(dayInputs, settings), upBase = basePlan(up, eff);
+    var up = uploadedDays(dayInputs, settings);
+    // With one HC for the whole period, the starting plan uses it too
+    if (fixedHC) up = up.map(function (d) { return Object.assign({}, d, { override: { hc: fixedHC.hc, outHc: fixedHC.out } }); });
+    var upBase = basePlan(up, eff);
     var facts = function (inp, r, ev) {
       return { date: inp.date, ev: ev, r: r, blocked: Boolean(r.hcBlocked), closed: Boolean(ev.closed), net: r.hcBlocked ? 0 : r.dayPoolHC,
         demand: workload(inp) };
@@ -6580,7 +6979,7 @@
     var days = dayInputs.map(function (inp, i) {
       var ov = inp.override || {}, ev = base.evalRes.days[i];
       // Only an HC or Out of HC typed on this day changes its Net HC: an edit elsewhere never does
-      var own = ov.hc != null || ov.outHc != null;
+      var own = !fixedHC && (ov.hc != null || ov.outHc != null);
       var plan = effFor(inp.date) === eff ? br : ramBase.roster;
       var d = facts(inp, plan.days[i], ev);
       if (!own && !d.blocked && !start[i].blocked) {
@@ -6612,6 +7011,18 @@
       var night = !none && (quarters || listedStarts(e) || []).some(function (s) { return s + dur > DAY; });
       return { eff: e, none: none, night: night, quarters: quarters, key: stable([e, quarters]) };
     });
+    // Female working hours: how many shifts outside them each day can be staffed by men
+    var outside = days.map(function () { return null; });
+    if (rules.femaleWindow.on) {
+      var who = rosterPeople(rules, fixedHC ? fixedHC.hc : days.reduce(function (m, d) { return Math.max(m, d.net); }, 0));
+      if (who.some(function (x) { return x.gender === 'F'; })) {
+        outside = days.map(function (d) {
+          if (d.closed || d.blocked || !d.net) return null;
+          var men = who.slice(0, d.net).filter(function (x) { return x.gender !== 'F'; }).length;
+          return Math.floor(d.heads * men / d.net);
+        });
+      }
+    }
     var overnight = shapes.some(function (x) { return x.night; });
     var warnings = br.warnings.filter(function (w) { return /Out of HC is larger|DAILY_POOL|exceeds operating window/.test(w); });
     var noStart = [], uncovered = [];
@@ -6627,7 +7038,9 @@
       var dayEff = shapes[i].eff;
       // A placeholder date keeps the app's builder on its plain single-day path
       var m = model(d.ev, dated ? d.date : 'day', shapes[i].none ? 0 : d.heads);
-      return cached('day|' + shapes[i].key + '|' + stable(inputs[i]) + '|' + stable(m) + '|' + d.r.reqDailyHC, function () {
+      var cap = outside[i];
+      var femaleKey = cap === null ? '' : '|f' + cap + rules.femaleWindow.start + rules.femaleWindow.end;
+      return cached('day|' + shapes[i].key + '|' + stable(inputs[i]) + '|' + stable(m) + '|' + d.r.reqDailyHC + femaleKey, function () {
         return best(function (f) {
           var mm = raised(m, d.r.reqDailyHC, f);
           if (f && mm === m) return null;
@@ -6641,6 +7054,11 @@
           if (shapes[i].quarters) {
             var legal = legalStarts(Object.assign({}, settings), rules, shiftSecFor(dayEff.productiveHours), d.ev.openSec, d.ev.closeSec);
             quarterMoves(one.days[0].agents, d.r.reqCurve, legal, d.ev.openSec, ivSec, d.ev.openSec === 0 && d.ev.closeSec >= DAY);
+          }
+          if (cap !== null) {
+            var durF = shiftSecFor(dayEff.productiveHours);
+            limitOutside(one.days[0].agents, d.r.reqCurve, legalStarts(settings, rules, durF, d.ev.openSec, d.ev.closeSec),
+              function (s) { return femaleOk(rules, s, durF); }, cap, d.ev.openSec, ivSec, d.ev.openSec === 0 && d.ev.closeSec >= DAY);
           }
           return { agents: one.days[0].agents, carryIn: one.days[0].carryIn || [], noStart: one.noStartDays.length > 0, uncovered: one.uncoveredHours,
             warnings: one.warnings.filter(function (w) { return w.indexOf('cannot fit') >= 0 || w.indexOf('exceeds shift') >= 0; }) };
@@ -6817,7 +7235,7 @@
     return { startSec: a.startSec, endSec: a.endSec, breaks: a.breaks.map(function (b) { return { type: b.type, start: b.start, end: b.end }; }) };
   }
   function dayFacts(off, heads, demand, b) {
-    return { net: b.dayPoolHC, off: off, heads: heads, demand: demand, reqCurve: b.reqCurve.slice(), shifts: b.agents.map(copyShift) };
+    return { gross: b.grossHC, net: b.dayPoolHC, off: off, heads: heads, demand: demand, reqCurve: b.reqCurve.slice(), shifts: b.agents.map(copyShift) };
   }
 
   /* Plain data handed to the assignment (also to the background worker) */
@@ -6850,6 +7268,7 @@
       var outs = src.map(function (d) { return (d.override && d.override.outHc != null) ? d.override.outHc : 0; });
       var out = Math.round(mean(outs, Number));
       var net = same.length ? round('net') : Math.round(mean(input.saved, function (d) { return d.net; }));
+      if (peopleSource(rules)) { net = input.saved[0].net; out = input.saved[0].gross - net; }
       day.override = { hc: net + out, outHc: out, offCount: closed ? 0 : Math.max(0, net - round('heads')) };
       return day;
     });
@@ -6880,13 +7299,13 @@
     return out;
   }
   /* Ways one kind of person (same days in HC) can spend one week: which days are worked */
-  function weekPatterns(person, w, days, offs) {
+  function weekPatterns(person, w, days, offs, can) {
     var inDays = [], closed = 0, open = [];
     for (var i = 0; i < 7; i++) {
       var d = w * 7 + i;
       if (person < days[d].net) {
         inDays.push(i);
-        if (days[d].legal.length) open.push(i); else closed++;
+        if (can[d]) open.push(i); else closed++;
       }
     }
     var need = Math.max(Math.min(offs, inDays.length), closed) - closed;
@@ -6905,14 +7324,17 @@
     return run;
   }
 
-  function offDays(days, people, offs, limit, variant, progress) {
-    var weeks = days.length / 7, states = Math.min(limit, days.length) + 1;
+  /* `crew` holds, per person: female, days that can be worked, days worked in a row before the period.
+   * `needMen` is the number of approved shifts per day that only men can work. */
+  function offDays(days, people, offs, limit, variant, progress, crew, needMen) {
+    var weeks = days.length / 7, states = Math.max(limit, days.length) + 1;
     var kinds = {}, kindOf = [];
     for (var p = 0; p < people; p++) {
-      var key = days.map(function (d) { return p < d.net ? 1 : 0; }).join('');
+      var me = crew[p];
+      var key = days.map(function (d, i) { return p < d.net ? (me.can[i] ? 2 : 1) : 0; }).join('');
       if (!kinds[key]) {
         var k = { weeks: [], viable: [] };
-        for (var w = 0; w < weeks; w++) k.weeks.push(weekPatterns(p, w, days, offs));
+        for (var w = 0; w < weeks; w++) k.weeks.push(weekPatterns(p, w, days, offs, me.can));
         // viable[w][run]: from here the rest of the period can still be worked inside the rules
         k.viable[weeks] = [];
         for (var s = 0; s < states; s++) k.viable[weeks][s] = true;
@@ -6922,26 +7344,26 @@
             k.viable[w][s] = k.weeks[w].list.some(function (work) { var t = runAfter(s, work, limit); return t >= 0 && k.viable[w + 1][Math.min(t, states - 1)]; });
           }
         }
-        if (!k.viable[0][0]) return null;
         kinds[key] = k;
       }
+      if (!kinds[key].viable[0][Math.min(me.run, states - 1)]) return { stuck: p };
       kindOf.push(kinds[key]);
     }
 
     var work = [], run = [];
-    for (p = 0; p < people; p++) { work.push(new Uint8Array(days.length)); run.push(0); }
+    for (p = 0; p < people; p++) { work.push(new Uint8Array(days.length)); run.push(Math.min(crew[p].run, states - 1)); }
     for (var wk = 0; wk < weeks; wk++) {
       var groups = {}, order = [];
       for (p = 0; p < people; p++) {
         var kind = kindOf[p], wp = kind.weeks[wk];
-        var gk = wp.key + '|' + run[p] + '|' + kind.viable[wk + 1].map(function (v) { return v ? 1 : 0; }).join('');
+        var gk = wp.key + '|' + (crew[p].female ? 'F' : 'M') + run[p] + '|' + kind.viable[wk + 1].map(function (v) { return v ? 1 : 0; }).join('');
         if (!groups[gk]) {
           var pats = [];
           wp.list.forEach(function (list) {
             var end = runAfter(run[p], list, limit);
             if (end >= 0 && kind.viable[wk + 1][Math.min(end, states - 1)]) pats.push({ work: list, end: end, mask: list.reduce(function (m, i) { return m | (1 << i); }, 0) });
           });
-          groups[gk] = { run: run[p], people: [], pats: pats, count: pats.map(function () { return 0; }) };
+          groups[gk] = { male: !crew[p].female, run: run[p], people: [], pats: pats, count: pats.map(function () { return 0; }) };
           order.push(groups[gk]);
         }
         groups[gk].people.push(p);
@@ -6973,32 +7395,37 @@
         aim[pick] += up ? 1 : -1; sum += up ? 1 : -1;
       }
 
-      var got = [0, 0, 0, 0, 0, 0, 0];
+      var got = [0, 0, 0, 0, 0, 0, 0], men = [0, 0, 0, 0, 0, 0, 0];
+      var need = [0, 1, 2, 3, 4, 5, 6].map(function (i) { return needMen[wk * 7 + i] || 0; });
       order.forEach(function (g) {
         g.people.forEach(function (who, n) {
           var best = -1, score = -Infinity;
           for (var j = 0; j < g.pats.length; j++) {
             var at = (j + who * (variant + 1) + variant) % g.pats.length, v = 0;
-            g.pats[at].work.forEach(function (x) { v += aim[x] - got[x]; });
+            g.pats[at].work.forEach(function (x) { v += aim[x] - got[x] + (g.male && men[x] < need[x] ? 2 : 0); });
             v -= g.pats[at].end * 0.001;
             if (v > score) { score = v; best = at; }
           }
           g.count[best]++;
-          g.pats[best].work.forEach(function (x) { got[x]++; });
+          g.pats[best].work.forEach(function (x) { got[x]++; if (g.male) men[x]++; });
         });
       });
 
       // Improve: move one person (or two) to other patterns while the day counts get closer
       var cost = function (i, n) { return (made[i] ? 1e3 : 1e6) * Math.abs(n - want[i]) + (n - aim[i]) * (n - aim[i]); };
       var floor = Math.abs(want.reduce(function (a, b) { return a + b; }, 0) - total);
-      var gain = function (vec) {
+      var lack = function (i, n) { return (made[i] ? 1e2 : 1e5) * Math.max(0, need[i] - n); };
+      var gain = function (vec, mv) {
         var v = 0;
-        for (var i = 0; i < 7; i++) if (vec[i]) v += cost(i, got[i] + vec[i]) - cost(i, got[i]);
+        for (var i = 0; i < 7; i++) {
+          if (vec[i]) v += cost(i, got[i] + vec[i]) - cost(i, got[i]);
+          if (mv && mv[i]) v += lack(i, men[i] + mv[i]) - lack(i, men[i]);
+        }
         return v;
       };
       var apply = function (m) {
         m.g.count[m.from]--; m.g.count[m.to]++;
-        for (var i = 0; i < 7; i++) got[i] += m.vec[i];
+        for (var i = 0; i < 7; i++) { got[i] += m.vec[i]; if (m.g.male) men[i] += m.vec[i]; }
       };
       for (var round = 0; round < 4 * people + 50; round++) {
         var moves = [], seen = {}, done = false;
@@ -7014,7 +7441,8 @@
                 sig = sig * 3 + vec[i] + 1;
               }
               var move = { g: g, from: from, to: to, vec: vec };
-              if (gain(vec) < -0.5) { apply(move); done = true; break; }
+              sig = sig * 2 + (g.male ? 1 : 0);
+              if (gain(vec, g.male ? vec : null) < -0.5) { apply(move); done = true; break; }
               if (!seen[sig]) { seen[sig] = []; moves.push(seen[sig]); }
               if (seen[sig].length < 2) seen[sig].push(move);
             }
@@ -7022,15 +7450,15 @@
         }
         if (done) continue;
         var miss = 0;
-        for (i = 0; i < 7; i++) miss += Math.abs(got[i] - want[i]);
+        for (i = 0; i < 7; i++) miss += Math.abs(got[i] - want[i]) + Math.max(0, need[i] - men[i]);
         if (miss <= floor) break;
         pairs: for (var a = 0; a < moves.length; a++) {
           for (var b = a; b < moves.length; b++) {
             var m1 = moves[a][0], m2 = a === b ? moves[a][1] : moves[b][0];
             if (!m2 || (m1.g === m2.g && m1.from === m2.from && m1.g.count[m1.from] < 2)) continue;
-            var both = [0, 0, 0, 0, 0, 0, 0];
-            for (i = 0; i < 7; i++) both[i] = m1.vec[i] + m2.vec[i];
-            if (gain(both) < -0.5) { apply(m1); apply(m2); done = true; break pairs; }
+            var both = [0, 0, 0, 0, 0, 0, 0], bothMen = [0, 0, 0, 0, 0, 0, 0];
+            for (i = 0; i < 7; i++) { both[i] = m1.vec[i] + m2.vec[i]; bothMen[i] = (m1.g.male ? m1.vec[i] : 0) + (m2.g.male ? m2.vec[i] : 0); }
+            if (gain(both, bothMen) < -0.5) { apply(m1); apply(m2); done = true; break pairs; }
           }
         }
         if (!done) break;
@@ -7052,16 +7480,22 @@
   }
 
   /* ---- 2. Start times ---- */
-  function startTimes(days, work, rules, settings, targets, universe, limit, effort, progress) {
+  function startTimes(days, work, rules, settings, targets, universe, limit, effort, progress, crew) {
     var kinds = work.map(function (x, who) { return days.map(function (d) { return who < d.net ? 1 : 0; }).join(''); });
+    var mixed = crew.some(function (c) { return c.female; });
     var U = universe, n = U.length, people = work.length, weeks = days.length / 7;
     var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
     var gap = rules.weeklyGap.on ? rules.weeklyGap.hours * 3600 : null;
-    var legal = days.map(function (d) {
-      var set = {};
-      d.legal.forEach(function (s) { set[s] = true; });
-      return U.map(function (s) { return set[s] ? 1 : 0; });
-    });
+    var flags = function (key) {
+      return days.map(function (d) {
+        var set = {};
+        d[key].forEach(function (s) { set[s] = true; });
+        return U.map(function (s) { return set[s] ? 1 : 0; });
+      });
+    };
+    var legalM = flags('legal'), legalF = mixed ? flags('legalF') : null;
+    // Starts that only men can take, so men fill those gaps first
+    var menOnly = mixed ? days.map(function (d, i) { return U.map(function (s, j) { return legalM[i][j] && !legalF[i][j]; }); }) : null;
     var near = [];
     for (var a = 0; a < n; a++) {
       near.push(U.map(function (s) { var x = Math.abs(s - U[a]); return gap === null || Math.min(x, DAY - x) <= gap ? 1 : 0; }));
@@ -7080,7 +7514,7 @@
 
     /* Latest start allowed on each day of a week for anchor `a`, so that the following week (first start no later than
      * `nextFirst`) stays possible. Returns the latest first start, or null. */
-    function limits(D, a, nextFirst, lim) {
+    function limits(legal, D, a, nextFirst, lim) {
       var latest = nextFirst;
       for (var j = D.length - 1; j >= 0; j--) {
         var d = D[j];
@@ -7097,7 +7531,8 @@
     var anchors = gap === null ? [0] : U.map(function (x, i) { return i; });
     var viable = {};
     function firstLatest(p) {
-      var key = work[p].join('');
+      var key = (crew[p].female ? 'F' : 'M') + work[p].join('');
+      var legal = crew[p].female ? legalF : legalM;
       if (viable[key]) return viable[key];
       var out = [], next = Infinity, lim = [];
       out[weeks] = Infinity;
@@ -7106,7 +7541,7 @@
         if (D.length) {
           var best = -Infinity;
           for (var i = 0; i < anchors.length; i++) {
-            var v = limits(D, anchors[i], next, lim);
+            var v = limits(legal, D, anchors[i], next, lim);
             if (v !== null && v > best) best = v;
           }
           next = best;
@@ -7121,7 +7556,7 @@
       if (!len) return true;
       var mine = chosen[p], d, j, s;
       for (j = 0; j < len; j++) if (mine[D[j]] >= 0) { count[D[j]][mine[D[j]]]--; }
-      var lo = -Infinity, prevStart = null;
+      var lo = crew[p].lo, prevStart = null, female = crew[p].female, legal = female ? legalF : legalM;
       for (d = w * 7 - 1; d >= 0; d--) if (work[p][d]) { lo = d * DAY + U[mine[d]] + days[d].dur + rest; prevStart = U[mine[d]]; break; }
       var next = Infinity;
       if (built) {
@@ -7136,6 +7571,7 @@
         for (s = 0; s < n; s++) {
           var short = targets[d][s] - count[d][s];
           c[s] = (short > 0 ? -1000 : 1000) - short;
+          if (short > 0 && menOnly && !female && menOnly[d][s]) c[s] -= 500;
           if (legal[d][s] && c[s] < low) low = c[s];
         }
         cost.push(c); cheapest.push(low);
@@ -7143,7 +7579,7 @@
       var bestTotal = Infinity, bestPath = null, lim = [];
       for (var ai = 0; ai < anchors.length; ai++) {
         var a = anchors[ai];
-        if (limits(D, a, next, lim) === null) continue;
+        if (limits(legal, D, a, next, lim) === null) continue;
         // Cannot beat the best week found so far: skip
         var bound = gap === null ? -Infinity : cost[0][a];
         for (j = 1; j < len && gap !== null; j++) bound += cheapest[j];
@@ -7192,8 +7628,10 @@
       return x;
     }
     var w, p;
+    // Women have fewer starts to choose from, so they choose first
+    var first = work.map(function (x, i) { return i; }).sort(function (a, b) { return (crew[b].female ? 1 : 0) - (crew[a].female ? 1 : 0) || a - b; });
     for (w = 0; w < weeks; w++) {
-      for (p = 0; p < people; p++) if (!solveWeek(p, w, false)) return null;
+      for (p = 0; p < people; p++) if (!solveWeek(first[p], w, false)) return { stuck: first[p] };
       progress(0.4 + 0.3 * (w + 1) / weeks, 'Choosing start times, week ' + (w + 1) + ' of ' + weeks);
     }
     var far = distance();
@@ -7218,7 +7656,7 @@
     }
     function weekRow(who, wk) { return Array.prototype.slice.call(work[who], wk * 7, wk * 7 + 7); }
     function runsOk(who) {
-      var run = 0;
+      var run = crew[who].run;
       for (var d = 0; d < days.length; d++) { run = work[who][d] ? run + 1 : 0; if (run > limit) return false; }
       return true;
     }
@@ -7247,7 +7685,7 @@
           for (var q = 0; q < people && far > 0 && budget > 0; q++) {
             // One partner of each kind is enough: same days in HC, off days and start times
             if (q === p || kinds[q] !== kinds[p]) continue;
-            var key = list[q][w].map(function (d) { return d + ':' + chosen[q][d]; }).join();
+            var key = (crew[q].female ? 'F' : 'M') + list[q][w].map(function (d) { return d + ':' + chosen[q][d]; }).join();
             if (seen[key]) continue;
             seen[key] = true;
             var trade = weekRow(p, w).join() !== weekRow(q, w).join();
@@ -7334,10 +7772,44 @@
     var days = p.days;
     var bad = days.filter(function (d) { return !d.closed && !d.legal.length; });
     if (bad.length) return { error: 'No start time is allowed on ' + bad[0].date + (bad.length > 1 ? ' and ' + (bad.length - 1) + ' more day(s)' : '') + '. Check the shift window, shift hours and start list.' };
-    var people = days.reduce(function (m, d) { return Math.max(m, d.net); }, 0);
+    var source = peopleSource(rules);
+    var people = days.reduce(function (m, d) { return Math.max(m, source ? d.gross : d.net); }, 0);
     if (!people) return { error: 'There are no people to assign.' };
+    if (people > MAX_PEOPLE * 2) return { error: 'Too many people to assign.' };
     var offs = offsPerWeek(settings);
     var limit = Math.max(1, Math.floor(Number(settings.maxConsecutiveDays) || days.length));
+    var list = rosterPeople(rules, people);
+    var femaleOn = rules.femaleWindow.on;
+    days.forEach(function (d) { d.legalF = femaleOn ? d.legal.filter(function (s) { return femaleOk(rules, s, d.dur); }) : d.legal; });
+    var past = history(rules.lastWeek, p.period.dates[0], list.map(function (x) { return x.id; }));
+    var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
+    var crew = list.map(function (x, k) {
+      var me = { female: femaleOn && x.gender === 'F', run: Math.min(past.people[k].run, limit), lo: past.people[k].end === null ? -Infinity : past.people[k].end + rest };
+      me.can = days.map(function (d, i) { return (me.female ? d.legalF : d.legal).some(function (s) { return i * DAY + s >= me.lo; }); });
+      return me;
+    });
+    var womenText = 'female hours ' + rules.femaleWindow.start + '-' + rules.femaleWindow.end;
+    // A day someone cannot work counts as one of their offs. More such days than offs cannot be done.
+    for (var k = 0; k < people; k++) {
+      for (var w = 0; w * 7 < days.length; w++) {
+        var inHC = 0, shut = 0, own = [];
+        for (var i = w * 7; i < w * 7 + 7; i++) {
+          if (k >= days[i].net) continue;
+          inHC++;
+          if (!days[i].legal.length) shut++;
+          else if (!crew[k].can[i]) own.push(days[i].date);
+        }
+        if (own.length && shut + own.length > Math.min(offs, inHC)) {
+          return { error: 'These rules cannot all be kept: ' + list[k].id + ' has no legal start on ' + shortDates(own) + ' (' + (crew[k].female ? womenText : 'rest after last week’s shift') +
+            '), which is more days off than ' + offs + ' a week. Change ' + (crew[k].female ? 'the female hours, ' : '') + 'the shift hours, rest hours, start times or offs.' };
+        }
+      }
+    }
+    var mixed = crew.some(function (c) { return c.female; });
+    var needMen = days.map(function (d) {
+      if (!mixed || !d.legalF.length) return 0;
+      return d.shifts.filter(function (a) { return !femaleOk(rules, a.startSec, d.dur); }).length;
+    });
     var seen = {};
     days.forEach(function (d) { d.legal.forEach(function (s) { seen[s] = true; }); });
     var universe = Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
@@ -7347,14 +7819,19 @@
     var work, chosen, targets, bestScore = Infinity;
     for (var v = 0; v < tries && bestScore > 0; v++) {
       var report1 = v ? function () {} : progress;
-      var w1 = offDays(days, people, offs, limit, v, report1);
-      if (!w1) return { error: offs + ' off(s) a week cannot be kept together with at most ' + limit + ' working days in a row. Change one of them.' };
+      var w1 = offDays(days, people, offs, limit, v, report1, crew, needMen);
+      if (w1.stuck !== undefined) {
+        return { error: offs + ' off(s) a week cannot be kept together with at most ' + limit + ' working days in a row' +
+          (crew[w1.stuck].run ? ' for ' + list[w1.stuck].id + ', who worked ' + crew[w1.stuck].run + ' days just before the period' : '') +
+          (crew[w1.stuck].female ? ' (' + womenText + ')' : '') + '. Change one of them.' };
+      }
       var t1 = days.map(function (d, i) {
         var heads = w1.reduce(function (n, w) { return n + w[i]; }, 0);
         return d.legal.length ? dayTargets(d, heads, universe, ivSec, d.openSec) : universe.map(function () { return 0; });
       });
-      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, 1e8 / tries, report1);
-      if (!c1) return { error: 'These rules cannot all be kept: shift hours plus rest hours leave no legal start. Change the rest hours, shift hours, weekly gap or start times.' };
+      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, 1e8 / tries, report1, crew);
+      if (c1.stuck !== undefined) return { error: 'These rules cannot all be kept: shift hours plus rest hours leave no legal start for ' + list[c1.stuck].id +
+        '. Change the rest hours, shift hours, weekly gap' + (crew[c1.stuck].female ? ', female hours' : '') + ' or start times.' };
       var score = 0;
       days.forEach(function (d, i) {
         var got = universe.map(function () { return 0; }), heads = 0;
@@ -7386,12 +7863,22 @@
       d.shifts.forEach(function (a) { was[a.startSec] = (was[a.startSec] || 0) + 1; });
       Object.keys(was).forEach(function (s) { moved += Math.max(0, was[s] - (now[s] || 0)); });
       var assigned = cells[i].filter(function (c) { return c && c !== 'out'; }).length;
-      report.push({ date: d.date, approved: d.heads, assigned: assigned, otherStart: Math.max(0, moved - Math.max(0, d.heads - assigned)) });
+      var line = { date: d.date, approved: d.heads, assigned: assigned, otherStart: Math.max(0, moved - Math.max(0, d.heads - assigned)) };
+      if (mixed) {
+        var late = cells[i].filter(function (c) { return c && c !== 'out' && !femaleOk(rules, c.startSec, d.dur); }).length;
+        line.lateShort = Math.max(0, needMen[i] - late);
+      }
+      report.push(line);
     });
     progress(1, 'Done');
     return { assigned: {
       version: 1, people: people, dates: p.period.dates, average: p.period.missing, noData: p.period.noData,
-      ids: Array.apply(null, { length: people }).map(function (x, i) { return code(i); }),
+      ids: list.map(function (x) { return x.id; }),
+      names: source === 'names' ? list.map(function (x) { return x.name; }) : null,
+      teams: list.some(function (x) { return x.team; }) && rules.teams.on ? list.map(function (x) { return x.team; }) : null,
+      genders: rules.teams.on || femaleOn ? list.map(function (x) { return x.gender; }) : null,
+      females: list.filter(function (x) { return x.gender === 'F'; }).length, femaleRule: femaleOn,
+      historyNotes: past.notes, lastNights: past.people.map(function (x) { return x.nights; }),
       cells: cells, report: report
     } };
   }
@@ -7440,6 +7927,7 @@
   function readAssigned(src) {
     var ok = src && typeof src === 'object' && typeof src.key === 'string' && Array.isArray(src.dates) && Array.isArray(src.ids) &&
       Array.isArray(src.average) && Array.isArray(src.report) && Array.isArray(src.cells) && src.cells.length === src.dates.length &&
+      ['names', 'teams', 'genders'].every(function (k) { return src[k] == null || (Array.isArray(src[k]) && src[k].length === src.ids.length); }) &&
       src.cells.every(function (row) {
         return Array.isArray(row) && row.length === src.ids.length && row.every(function (c) {
           return c === null || c === 'out' || (c && isFinite(c.startSec) && isFinite(c.endSec) && Array.isArray(c.breaks));
@@ -7457,6 +7945,8 @@
     blockedReason: blockedReason, shiftHours: shiftHours, offsPerWeek: offsPerWeek, effectiveSettings: effectiveSettings, stable: stable,
     buildBusinessSchedule: buildBusinessSchedule, shiftList: shiftList, weekText: weekText, snapshot: snapshot, readSnapshot: readSnapshot,
     hoursFor: hoursFor, legalStarts: legalStarts, ruledStarts: ruledStarts, shiftSecFor: shiftSecFor, fullPeriod: fullPeriod,
+    hcInputs: hcInputs, hcText: hcText, rosterPeople: rosterPeople, peopleSource: peopleSource, femaleOk: femaleOk, readCsv: readCsv,
+    parseTeams: parseTeams, parseNames: parseNames, parseLastWeek: parseLastWeek, history: history, cleanPeople: cleanPeople,
     assignInput: assignInput, assignRoster: assignRoster, assignedRoster: assignedRoster, readAssigned: readAssigned
   };
 })(typeof self !== 'undefined' ? self : window);
@@ -8490,6 +8980,7 @@
     femaleWindow: { start: { d: '07:00', time: true }, end: { d: '22:00', time: true } },
     weeklyGap: { hours: { d: 3, min: 0, max: 12 } },
     weeklyOffsBalance: {},
+    teams: {},
     overnight: { startTime: { d: '00:00', time: true }, minHeads: { d: 10, min: 0, max: 500, int: true } },
     ramadan: { from: { d: '', date: true }, to: { d: '', date: true }, hours: { d: 6, min: 2, max: 12 } }
   };
@@ -8524,6 +9015,9 @@
     var fw = out.femaleWindow;
     if (fw.end <= fw.start) { fw.start = ROSTER_RULE_SPEC.femaleWindow.start.d; fw.end = ROSTER_RULE_SPEC.femaleWindow.end.d; }
     if (out.ramadan.from && out.ramadan.to && out.ramadan.to < out.ramadan.from) out.ramadan.to = out.ramadan.from;
+    // Team list, names file and last week's roster
+    var people = R.cleanPeople(src);
+    out.teams.list = people.teams; out.names = people.names; out.lastWeek = people.lastWeek;
     return out;
   }
   function getDefaultRosterRules() { return sanitizeRosterRules(null); }
@@ -8643,6 +9137,7 @@
 
   function clearAssigned() {
     STATE.assigned = null; STATE.assignedLive = false; STATE.assignAsk = null; STATE.avgAccepted = ''; STATE.schedSim = {};
+    STATE.pendingPeople = null;
   }
 
   function cloneDays(days) { return JSON.parse(JSON.stringify(days)); }
@@ -8774,6 +9269,8 @@
   }
   /* Settings the live plan was made with */
   function planSettings() { return STATE.roster && STATE.roster.business ? R.effectiveSettings(STATE.settings, STATE.rosterRules) : STATE.settings; }
+  /* With teams or a names file the HC is one number for the whole period: evaluate the days the schedule was built on */
+  function planInputs(days) { return R.hcInputs(days, STATE.settings, STATE.rosterRules).inputs; }
   function isLargeSchedule() {
     var total = (STATE.evalRes ? STATE.evalRes.days : []).reduce(function (n, d) { return n + (d.dayHC || 0); }, 0);
     return total > 4000 && !R.blockedReason(STATE.dayInputs, STATE.settings);
@@ -8789,11 +9286,12 @@
     STATE.business = b;
     STATE.bestOfN = null;
     var eff = R.effectiveSettings(STATE.settings, STATE.rosterRules);
-    STATE.evalRes = SC.evaluatePlan(STATE.dayInputs, eff, STATE.roster);
+    var inputs = planInputs(STATE.dayInputs);
+    STATE.evalRes = SC.evaluatePlan(inputs, eff, STATE.roster);
     STATE.assignedLive = false;
     if (STATE.assigned && STATE.assigned.key === currentSnapshot().key) {
       STATE.roster = R.assignedRoster(STATE.assigned, b.roster, STATE.evalRes.days, eff);
-      STATE.evalRes = SC.evaluatePlan(STATE.dayInputs, eff, STATE.roster);
+      STATE.evalRes = SC.evaluatePlan(inputs, eff, STATE.roster);
       STATE.assignedLive = true;
     }
     updateChrome();
@@ -9000,11 +9498,18 @@
     a.average.forEach(function (d) { avg[d] = true; });
     var stale = rosterStale();
     var people = a.ids.map(function (id, k) { return { id: id, k: k }; });
+    // Extra columns only for the options that are on. They are part of the CSV, which can be loaded again as last week's roster.
+    var extra = [];
+    if (a.names) extra.push({ label: 'Name', head: 'Name', get: function (k) { return a.names[k]; } });
+    if (a.teams) extra.push({ label: 'Team', head: 'Team', get: function (k) { return a.teams[k]; } });
+    if (a.genders) extra.push({ label: 'M/F', head: 'Gender', get: function (k) { return a.genders[k] === 'F' ? 'F' : 'M'; } });
+    if (a.teams) people.sort(function (x, y) { var s = a.teams[x.k], t = a.teams[y.k]; return s < t ? -1 : s > t ? 1 : x.id < y.id ? -1 : 1; });
     var cellText = function (c) { return c === 'out' ? 'Out of HC' : c ? DT.fmtSecToHHMM(c.startSec) + '–' + DT.fmtSecToHHMM(c.endSec) : 'OFF'; };
     var offs = function (k) { return a.cells.reduce(function (n, row) { return n + (row[k] === null ? 1 : 0); }, 0); };
     var worked = function (k) { return a.cells.reduce(function (n, row) { return n + (row[k] && row[k] !== 'out' ? 1 : 0); }, 0); };
     var rosterRow = function (p) {
-      var cells = [el('td', { class: 'num', text: p.id }), el('td', { class: 'num right', text: worked(p.k) + 'W / ' + offs(p.k) + 'O' })];
+      var cells = [el('td', { class: 'num', text: p.id })].concat(extra.map(function (x) { return el('td', { dir: 'auto', text: x.get(p.k) }); }),
+        [el('td', { class: 'num right', text: worked(p.k) + 'W / ' + offs(p.k) + 'O' })]);
       a.dates.forEach(function (date, i) {
         var c = a.cells[i][p.k];
         var td = el('td', { class: 'num' + (c && c !== 'out' ? '' : ' muted center'), text: cellText(c), style: avg[date] ? 'opacity:.45' : '' });
@@ -9020,18 +9525,21 @@
     var notes = [];
     if (a.average.length) notes.push('Grey "Average" days have no data. They are in the roster only, never in Results.');
     if (a.noData.length) notes.push('No data for ' + a.noData.join(', ') + ': the average of all days was used.');
-    notes.push('Everyone is taken as off before ' + a.dates[0] + '.');
+    (a.historyNotes || ['Everyone is taken as off before ' + a.dates[0] + '.']).forEach(function (t) { notes.push(t); });
+    if (a.femaleRule) notes.push(a.females + ' women, kept inside female working hours.');
+    var lateShort = a.report.reduce(function (n, x) { return n + (x.lateShort || 0); }, 0);
     root.appendChild(el('div', { class: 'panel', id: 'roster-panel', style: stale ? 'opacity:.6' : '' }, [
       el('div', { class: 'panel-head' }, [el('div', null, [
         el('h2', { class: 'panel-title', text: 'Roster (' + a.ids.length + ' people)' + (stale ? ' — needs assigning again' : '') }),
-        el('p', { class: 'panel-sub', text: notes.join(' ') })
+        el('p', { class: 'panel-sub', id: 'roster-notes', text: notes.join(' ') })
       ])]),
+      lateShort ? el('div', { class: 'notice notice-warn', id: 'late-short', text: 'Not enough men: ' + lateShort + ' shift(s) outside female hours could not be filled. Those people start at another time instead.' }) : null,
       buildPagedTable({
         id: 'assigned-roster',
-        headers: [{ label: 'Agent ID' }, { label: 'Work / Off', cls: 'right' }].concat(a.dates.map(function (d) { return { label: d.slice(5) + (avg[d] ? ' Average' : '') }; })),
+        headers: [{ label: 'Agent ID' }].concat(extra.map(function (x) { return { label: x.label }; }), [{ label: 'Work / Off', cls: 'right' }]).concat(a.dates.map(function (d) { return { label: d.slice(5) + (avg[d] ? ' Average' : '') }; })),
         rows: people, row: rosterRow,
-        exportHeaders: ['Agent_ID', 'Work_Days', 'Off_Days'].concat(a.dates.map(function (d) { return d + (avg[d] ? ' Average' : ''); })),
-        exportRows: function () { return people.map(function (p) { return [p.id, worked(p.k), offs(p.k)].concat(a.cells.map(function (row) { return cellText(row[p.k]); })); }); },
+        exportHeaders: ['Agent_ID'].concat(extra.map(function (x) { return x.head; }), ['Work_Days', 'Off_Days']).concat(a.dates.map(function (d) { return d + (avg[d] ? ' Average' : ''); })),
+        exportRows: function () { return people.map(function (p) { return [p.id].concat(extra.map(function (x) { return x.get(p.k); }), [worked(p.k), offs(p.k)]).concat(a.cells.map(function (row) { return cellText(row[p.k]); })); }); },
         exportName: 'queuelab-assigned-roster', sheetName: 'Roster', defaultSize: 25
       })
     ]));
@@ -9576,6 +10084,7 @@
       scRoster = cloneDays(STATE.roster);
     }
     // Required HC must reflect the scenario's volume, AHT, shrinkage and patience
+    if (STATE.roster && STATE.roster.business) sDays = planInputs(sDays);
     SC.syncRequirements(scRoster, sDays, sSet);
     return SC.evaluatePlan(sDays, sSet, scRoster);
   }
@@ -10505,30 +11014,191 @@
     ]));
   }
 
-  /* Master switch of the new roster rules. On = the Daily Planner becomes a numbers-only business schedule. */
+  /* A changed rule or list: rebuild (in the background for large data) and redraw, keeping the focus */
+  function commitRules(next, reason, focusId) {
+    next = sanitizeRosterRules(next);
+    var apply = function () {
+      STATE.rosterRules = next;
+      if (STATE.dayInputs.length) recomputePlan(true, reason);
+      renderSettings();
+      var again = focusId && document.getElementById(focusId);
+      if (again) again.focus({ preventScroll: true });
+    };
+    if (businessActive() && isLargeSchedule()) {
+      flushRecompute();
+      runJob('BUSINESS', { dayInputs: STATE.dayInputs, settings: STATE.settings, rules: next }, function (res) {
+        R.prime(res.cache);
+        apply();
+      });
+      return;
+    }
+    apply();
+  }
+  function rulesCopy() { return JSON.parse(JSON.stringify(STATE.rosterRules)); }
+
+  /* ---- Team list, names file, last week's roster ---- */
+  var PEOPLE_FILES = {
+    teams: { title: 'team list', template: 'Team,Males,Females\r\nTeam A,8,4\r\nTeam B,9,3\r\n', file: 'team-list-template.csv', parse: 'parseTeams' },
+    names: { title: 'names file', template: 'ID,Name,Gender,Team\r\n00101,Sara Ali,F,Team A\r\n00102,Omar Hassan,M,Team A\r\n00103,Mona Said,F,Team B\r\n', file: 'names-template.csv', parse: 'parseNames' },
+    lastWeek: { title: 'last week’s roster', parse: 'parseLastWeek' }
+  };
+  function readPeopleFile(kind, text) {
+    var res = R[PEOPLE_FILES[kind].parse](text);
+    STATE.pendingPeople = { kind: kind, res: res };
+    renderSettings();
+  }
+  function usePeopleFile() {
+    var p = STATE.pendingPeople;
+    if (!p || p.res.errors.length) return;
+    var next = rulesCopy();
+    STATE.pendingPeople = null;
+    if (p.kind === 'teams') next.teams.list = p.res.teams;
+    else if (p.kind === 'names') next.names = p.res.people;
+    else next.lastWeek = p.res.data;
+    commitRules(next, 'The ' + PEOPLE_FILES[p.kind].title + ' was loaded');
+  }
+  /* What the upload would do, before it is used */
+  function lastWeekNotes(data) {
+    if (!STATE.business) return [];
+    var period = R.fullPeriod(STATE.business.days.map(function (d) { return d.date; }));
+    if (!period) return [];
+    var inputs = R.hcInputs(STATE.dayInputs, STATE.settings, STATE.rosterRules).info;
+    var n = inputs ? inputs.hc : STATE.business.days.reduce(function (m, d) { return Math.max(m, d.net); }, 0);
+    var h = R.history(data, period.dates[0], R.rosterPeople(STATE.rosterRules, n).map(function (x) { return x.id; }));
+    return [h.matched + ' of ' + n + ' people found in it, by ID.'].concat(h.notes);
+  }
+  function smallTable(heads, rows) {
+    return el('div', { class: 'table-wrap', style: 'max-height:220px;overflow:auto;margin:6px 0' }, [el('table', null, [
+      el('thead', null, [el('tr', null, heads.map(function (h) { return el('th', { text: h }); }))]),
+      el('tbody', null, rows.map(function (r) { return el('tr', null, r.map(function (c) { return el('td', { dir: 'auto', text: String(c) }); })); }))
+    ])]);
+  }
+  function buildPreview(kind) {
+    var p = STATE.pendingPeople;
+    if (!p || p.kind !== kind) return null;
+    var res = p.res, bad = res.errors.length > 0, body = [];
+    if (bad) {
+      body.push(el('div', { text: 'The file was not loaded. ' + res.errors.length + ' problem(s):' }));
+      res.errors.slice(0, 8).forEach(function (t) { body.push(el('div', { dir: 'auto', text: t })); });
+      if (res.errors.length > 8) body.push(el('div', { text: '… and ' + (res.errors.length - 8) + ' more.' }));
+    } else if (kind === 'teams') {
+      body.push(el('div', { text: 'Preview: ' + res.teams.length + ' team(s). This replaces the team list.' }));
+      body.push(smallTable(['Team', 'Males', 'Females'], res.teams.map(function (t) { return [t.name, t.male, t.female]; })));
+    } else if (kind === 'names') {
+      body.push(el('div', { text: 'Preview: ' + res.people.length + ' people' + (res.unknown ? ', ' + res.unknown + ' with unknown gender (counted as male)' : '') + '.' }));
+      body.push(smallTable(['ID', 'Name', 'Gender', 'Team'], res.people.slice(0, 8).map(function (x) { return [x.id, x.name, x.gender === 'U' ? 'Unknown' : x.gender, x.team]; })));
+    } else {
+      body.push(el('div', { text: 'Preview: ' + res.data.ids.length + ' people, ' + res.data.dates[0] + ' to ' + res.data.dates[res.data.dates.length - 1] + '.' }));
+      lastWeekNotes(res.data).forEach(function (t) { body.push(el('div', { text: t })); });
+    }
+    body.push(el('div', { class: 'row', style: 'margin-top:8px' }, [
+      bad ? null : el('button', { type: 'button', class: 'btn btn-sm btn-primary', id: 'people-use', onclick: usePeopleFile }, ['Use this file']),
+      el('button', { type: 'button', class: 'btn btn-sm', id: 'people-cancel', onclick: function () { STATE.pendingPeople = null; renderSettings(); } }, [bad ? 'Close' : 'Cancel'])
+    ]));
+    return el('div', { class: 'notice' + (bad ? ' notice-err' : ''), id: 'people-preview', role: bad ? 'alert' : 'status' }, body);
+  }
+  function uploadButtons(kind, label, extra) {
+    var on = STATE.rosterRules.enabled, spec = PEOPLE_FILES[kind];
+    var input = el('input', { type: 'file', accept: '.csv,.txt', class: 'hidden', id: kind + '-file' });
+    input.addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (!f) return;
+      var reader = new FileReader();
+      reader.onload = function (ev) { readPeopleFile(kind, String(ev.target.result || '')); };
+      reader.readAsText(f);
+      e.target.value = '';
+    });
+    return el('div', { class: 'row', style: 'flex-wrap:wrap;gap:8px;margin:6px 0' }, [
+      el('button', { type: 'button', class: 'btn btn-sm', id: kind + '-upload', disabled: !on, onclick: function () { input.click(); } }, [label]),
+      spec.template ? el('button', { type: 'button', class: 'btn btn-sm', disabled: !on, onclick: function () { downloadText(spec.file, '\uFEFF' + spec.template, 'text/csv;charset=utf-8'); } }, ['CSV template']) : null
+    ].concat(extra || [], [input]));
+  }
+  function buildTeamEditor() {
+    var on = STATE.rosterRules.enabled, list = STATE.rosterRules.teams.list, named = STATE.rosterRules.names.length > 0;
+    var save = function (change, focusId) { var next = rulesCopy(); change(next.teams.list); commitRules(next, 'Team list changed', focusId); };
+    var count = function (i, key) {
+      return el('input', { type: 'number', min: 0, max: 2000, step: 1, style: 'width:80px', id: 'team-' + i + '-' + key, 'aria-label': key === 'male' ? 'Males' : 'Females',
+        value: list[i][key], disabled: !on, onchange: function (e) {
+          var v = readNumber(e.target);
+          if (v === null || v < 0 || v !== Math.floor(v)) { showNotice('Enter a whole number, 0 or more.', 'warn'); renderSettings(); return; }
+          save(function (l) { l[i][key] = v; }, 'team-' + i + '-' + key);
+        } });
+    };
+    var rows = list.map(function (t, i) {
+      return el('div', { class: 'row team-row', style: 'gap:8px;flex-wrap:wrap;margin:4px 0' }, [
+        el('input', { type: 'text', dir: 'auto', style: 'width:150px', id: 'team-' + i + '-name', 'aria-label': 'Team name', value: t.name, disabled: !on, onchange: function (e) {
+          var v = e.target.value.trim();
+          if (!v || list.some(function (x, j) { return j !== i && x.name.toLowerCase() === v.toLowerCase(); })) {
+            showNotice(v ? 'There is already a team called ' + v + '.' : 'A team needs a name.', 'warn'); renderSettings(); return;
+          }
+          save(function (l) { l[i].name = v; }, 'team-' + i + '-name');
+        } }),
+        el('label', { class: 'row' }, ['Males', count(i, 'male')]),
+        el('label', { class: 'row' }, ['Females', count(i, 'female')]),
+        el('button', { type: 'button', class: 'btn btn-sm btn-ghost', 'aria-label': 'Remove team ' + t.name, disabled: !on, onclick: function () { save(function (l) { l.splice(i, 1); }); } }, ['Remove'])
+      ]);
+    });
+    var males = list.reduce(function (n, t) { return n + t.male; }, 0), females = list.reduce(function (n, t) { return n + t.female; }, 0);
+    var add = el('button', { type: 'button', class: 'btn btn-sm', id: 'team-add', disabled: !on, onclick: function () {
+      var n = 1;
+      while (list.some(function (t) { return t.name.toLowerCase() === 'team ' + n; })) n++;
+      save(function (l) { l.push({ name: 'Team ' + n, male: 1, female: 0 }); }, 'team-' + list.length + '-name');
+    } }, ['Add team']);
+    return el('div', { id: 'team-editor' }, [
+      named ? el('div', { class: 'muted', text: 'A names file is loaded, so it is used instead of this list.' }) : null,
+      el('div', { style: (named ? 'opacity:.5;' : '') + 'max-height:260px;overflow:auto' }, rows),
+      list.length ? el('div', { class: 'muted', id: 'team-total', text: list.length + ' team(s), ' + (males + females) + ' people: ' + males + ' male, ' + females + ' female.' }) : null,
+      uploadButtons('teams', 'Upload team CSV', [add]),
+      buildPreview('teams')
+    ]);
+  }
+  function femaleSummary() {
+    var r = STATE.rosterRules;
+    if (r.names.length) {
+      var f = r.names.filter(function (p) { return p.gender === 'F'; }).length, u = r.names.filter(function (p) { return p.gender === 'U'; }).length;
+      return f + ' of ' + r.names.length + ' people are female (names file). Unknown gender, counted as male: ' + u + '.';
+    }
+    var n = r.teams.list.reduce(function (a, t) { return a + t.female; }, 0);
+    return n ? n + ' female (from the team list).' : 'No team list or names file says who is female, so everyone is male.';
+  }
+  function buildPeopleFiles() {
+    var on = STATE.rosterRules.enabled, r = STATE.rosterRules, w = r.lastWeek;
+    var remove = function (key, empty, what) {
+      return el('button', { type: 'button', class: 'btn btn-sm btn-ghost', id: key + '-remove', disabled: !on, onclick: function () {
+        var next = rulesCopy(); next[key] = empty; STATE.pendingPeople = null; commitRules(next, what + ' removed');
+      } }, ['Remove']);
+    };
+    return el('div', { style: on ? '' : 'opacity:.5' }, [
+      el('div', { style: 'margin:0 0 10px' }, [
+        el('div', { text: 'Names file (optional)' }),
+        el('div', { class: 'muted', style: 'font-size:12px', text: 'ID, name, gender, team. It replaces the team counts and the codes. It stays on this computer (and in your saved config).' }),
+        r.names.length ? el('div', { id: 'names-loaded', text: r.names.length + ' names loaded.' }) : null,
+        uploadButtons('names', 'Upload names CSV', r.names.length ? [remove('names', [], 'Names file')] : []),
+        buildPreview('names')
+      ]),
+      el('div', { style: 'margin:0 0 10px' }, [
+        el('div', { text: 'Last week’s roster (optional)' }),
+        el('div', { class: 'muted', style: 'font-size:12px', text: 'The roster CSV from Schedules for the days just before this period. Used for rest and days in a row. Without it everyone is taken as off before the period.' }),
+        w ? el('div', { id: 'lastWeek-loaded' }, [el('div', { text: 'Loaded: ' + w.ids.length + ' people, ' + w.dates[0] + ' to ' + w.dates[w.dates.length - 1] + '.' })]
+          .concat(lastWeekNotes(w).map(function (t) { return el('div', { class: 'muted', text: t }); }))) : null,
+        uploadButtons('lastWeek', 'Upload last week CSV', w ? [remove('lastWeek', null, 'Last week’s roster')] : []),
+        buildPreview('lastWeek')
+      ])
+    ]);
+  }
+
   /* The rule boxes: each unticked box leaves things as they are today */
   function buildRuleBoxes() {
     var on = STATE.rosterRules.enabled, rules = STATE.rosterRules, set = STATE.settings;
     var change = function (rule, key, value, reason) {
-      var next = JSON.parse(JSON.stringify(STATE.rosterRules));
+      var next = rulesCopy();
       next[rule][key] = value;
-      next = sanitizeRosterRules(next);
-      var apply = function () {
-        STATE.rosterRules = next;
-        if (STATE.dayInputs.length) recomputePlan(true, reason);
+      if (rule === 'femaleWindow' && next.femaleWindow.end <= next.femaleWindow.start) {
+        showNotice('Female working hours: the latest end must be after the earliest start. Not changed.', 'warn');
         renderSettings();
-        var again = document.getElementById('rule-' + rule + '-' + key);
-        if (again) again.focus({ preventScroll: true });
-      };
-      if (businessActive() && isLargeSchedule()) {
-        flushRecompute();
-        runJob('BUSINESS', { dayInputs: STATE.dayInputs, settings: STATE.settings, rules: next }, function (res) {
-          R.prime(res.cache);
-          apply();
-        });
         return;
       }
-      apply();
+      commitRules(next, reason, 'rule-' + rule + '-' + key);
     };
     var field = function (rule, key, attrs, reason, parse) {
       var input = el('input', Object.assign({ id: 'rule-' + rule + '-' + key, disabled: !on || !rules[rule].on, value: rules[rule][key], onchange: function (e) {
@@ -10566,6 +11236,13 @@
       box('ramadan', 'Ramadan', 'Between these dates, shifts have these productive hours.', [
         word('From'), field('ramadan', 'from', date, 'Ramadan dates changed'), word('To'), field('ramadan', 'to', date, 'Ramadan dates changed'),
         field('ramadan', 'hours', Object.assign({ min: 2, max: 12, step: 0.5 }, num), 'Ramadan hours changed', readNumber), word('hours')]),
+      box('femaleWindow', 'Female working hours', 'A woman’s whole shift is between these times. Kept when assigning.', [
+        word('Earliest start'), field('femaleWindow', 'start', time, 'Female working hours changed'),
+        word('Latest end'), field('femaleWindow', 'end', time, 'Female working hours changed')]),
+      on && rules.femaleWindow.on ? el('div', { class: 'muted', id: 'female-count', style: 'margin:-6px 0 10px', text: femaleSummary() }) : null,
+      box('teams', 'Teams', 'Everyone belongs to a team. HC: blank means the team total; more HC than listed adds men to the smallest team; more listed than HC raises HC. Shifts are not yet grouped by team.', []),
+      rules.teams.on || rules.femaleWindow.on ? buildTeamEditor() : null,
+      buildPeopleFiles(),
       none ? el('div', { class: 'notice notice-warn', id: 'no-legal-start', text: 'No start time is allowed. Check the shift window, shift hours and start list.' }) : null,
       on ? el('div', { class: 'muted', id: 'kept-rules', style: 'margin-bottom:10px', text: 'Always kept when assigning: ' + set.minRestHours + ' h rest, at most ' + set.maxConsecutiveDays +
         ' days in a row, ' + set.weeklyOffDays + ' offs a week, eligible start list ' + (list ? 'on (' + set.eligibleStarts.join(', ') + ')' : 'off') + '. Change these in the settings below.' }) : null
@@ -11364,13 +12041,14 @@
     }
     var biz = STATE.business;
     var baseEval = biz
-      ? SC.evaluatePlan(STATE.baseDayInputs, planSettings(), R.buildBusinessSchedule(STATE.baseDayInputs, STATE.settings, STATE.rosterRules).roster)
+      ? SC.evaluatePlan(planInputs(STATE.baseDayInputs), planSettings(), R.buildBusinessSchedule(STATE.baseDayInputs, STATE.settings, STATE.rosterRules).roster)
       : SC.evaluatePlan(STATE.baseDayInputs, STATE.settings, STATE.baselineRoster);
     var curEval = STATE.evalRes;
     var ambDaysP = curEval.days.filter(function (d) { return d.hcAmbiguous; });
     var isBlockedP = Boolean(curEval.hcBlocked || ambDaysP.length > 0);
     if (isBlockedP) root.appendChild(buildHcAmbiguityPanel(ambDaysP));
 
+    var hcInfo = biz ? R.hcInputs(STATE.dayInputs, STATE.settings, STATE.rosterRules).info : null;
     var pm = targetModeOf(STATE.settings.targetMode);
     var tCol = pm === 'ANSWER' ? { key: 'targetAnswer', scale: 100, min: 1, max: 99.9, step: 1, label: 'Ans Tgt %', exp: 'Ans_Tgt_Pct' }
       : pm === 'ASA' ? { key: 'targetASA', scale: null, min: 0.5, max: 600, step: 1, label: 'ASA Tgt s', exp: 'ASA_Tgt_s' }
@@ -11385,7 +12063,8 @@
       var cd = curEval.days[idx];
 
       // With a roster in force the Off box shows the roster's count, not the typed plan
-      var fromRoster = function (key) { return key === 'offCount' && STATE.assignedLive; };
+      // With teams or a names file the HC boxes show what is really used
+      var fromRoster = function (key) { return (key === 'offCount' && STATE.assignedLive) || (Boolean(hcInfo) && (key === 'hc' || key === 'outHc')); };
       function mkInp(key, scale, val, min, max, step) {
         var effMin = min != null ? min : (scale === 100 ? 0 : null);
         var effMax = max != null ? (scale === 100 ? Math.min(100, max) : max) : (scale === 100 ? 100 : null);
@@ -11538,6 +12217,8 @@
         ])
       ]),
       outOfHcNotice(curEval.days),
+      hcInfo ? el('div', { class: 'notice' + (hcInfo.fileHC !== null && hcInfo.total > hcInfo.fileHC ? ' notice-warn' : ''), id: 'hc-used' },
+        R.hcText(hcInfo).map(function (t) { return el('div', { text: t }); }).concat([el('div', { class: 'muted', text: 'To lower HC or Out of HC, change the highest days (Copy all copies every box of a day).' })])) : null,
       STATE.rosterRules.enabled && !biz ? el('div', { class: 'notice notice-warn', id: 'business-blocked', text: R.blockedReason(STATE.dayInputs, STATE.settings) }) : null,
       biz && biz.roster.warnings.length ? el('div', { class: 'notice notice-warn', text: biz.roster.warnings.slice(0, 3).join(' · ') }) : null,
       biz ? buildBusinessBar(isBlockedP) : null,
