@@ -6971,6 +6971,8 @@
     if (fixedHC) up = up.map(function (d) { return Object.assign({}, d, { override: { hc: fixedHC.hc, outHc: fixedHC.out } }); });
     var upBase = basePlan(up, eff);
     var facts = function (inp, r, ev) {
+      // The app's builder ignores a typed HC on a closed day, so the one HC is put there too
+      if (fixedHC) r = Object.assign({}, r, { grossHC: fixedHC.hc, dayPoolHC: fixedHC.hc - fixedHC.out, outApplied: true, hcAssumed: false });
       return { date: inp.date, ev: ev, r: r, blocked: Boolean(r.hcBlocked), closed: Boolean(ev.closed), net: r.hcBlocked ? 0 : r.dayPoolHC,
         demand: workload(inp) };
     };
@@ -6979,10 +6981,10 @@
     var days = dayInputs.map(function (inp, i) {
       var ov = inp.override || {}, ev = base.evalRes.days[i];
       // Only an HC or Out of HC typed on this day changes its Net HC: an edit elsewhere never does
-      var own = !fixedHC && (ov.hc != null || ov.outHc != null);
+      var own = (ov.hc != null || ov.outHc != null);
       var plan = effFor(inp.date) === eff ? br : ramBase.roster;
       var d = facts(inp, plan.days[i], ev);
-      if (!own && !d.blocked && !start[i].blocked) {
+      if (!fixedHC && !own && !d.blocked && !start[i].blocked) {
         var u = upBase.roster.days[i];
         d.net = u.dayPoolHC;
         d.r = Object.assign({}, plan.days[i], { grossHC: u.grossHC, outApplied: u.outApplied, hcAssumed: u.hcAssumed });
