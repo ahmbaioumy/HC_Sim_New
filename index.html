@@ -7940,10 +7940,17 @@
 
   /* A background worker can do the slow first build; its results are handed back with these two */
   function exportCache() { return Array.from(cache); }
-  function prime(entries) { entries.forEach(function (e) { cache.set(e[0], e[1]); }); }
+  /* For the background worker that stays alive: only what it has not handed over yet */
+  var handed = new Set();
+  function newCache() {
+    var out = [];
+    cache.forEach(function (v, k) { if (!handed.has(k)) { out.push([k, v]); handed.add(k); } });
+    return out;
+  }
+  function prime(entries, known) { entries.forEach(function (e) { cache.set(e[0], e[1]); if (known) handed.add(e[0]); }); }
 
   root.WFM_ROSTER = {
-    exportCache: exportCache, prime: prime, placeRemaining: placeRemaining,
+    newCache: newCache, exportCache: exportCache, prime: prime, placeRemaining: placeRemaining,
     blockedReason: blockedReason, shiftHours: shiftHours, offsPerWeek: offsPerWeek, effectiveSettings: effectiveSettings, stable: stable,
     buildBusinessSchedule: buildBusinessSchedule, shiftList: shiftList, weekText: weekText, snapshot: snapshot, readSnapshot: readSnapshot,
     hoursFor: hoursFor, legalStarts: legalStarts, ruledStarts: ruledStarts, shiftSecFor: shiftSecFor, fullPeriod: fullPeriod,
@@ -9168,15 +9175,58 @@
     pendingRe = { rebuild: rebuildRoster || Boolean(prev && prev.rebuild), reason: reason };
     pendingRe.timer = setTimeout(runPending, 150);
   }
+  /* Large business schedules: a background worker does the slow part of a rebuild first, so the screen does not freeze.
+   * It only fills the cache; the rebuild itself is the same as always, and runs at once if something needs it sooner. */
+  var warm = null;
+  function warmCache(done) {
+    try {
+      var message = { task: 'WARM', dayInputs: STATE.dayInputs, settings: STATE.settings, rules: STATE.rosterRules };
+      if (!warm) {
+        var w = new Worker(URL.createObjectURL(new Blob([buildWorkerSource()], { type: 'application/javascript' })));
+        warm = { worker: w, waiting: {}, next: 0 };
+        w.onmessage = function (ev) {
+          var f = warm && warm.waiting[ev.data.id];
+          if (ev.data.type !== 'DONE') { stopWarm(); return; }
+          delete warm.waiting[ev.data.id];
+          R.prime(ev.data.cache);
+          if (f) f();
+        };
+        w.onerror = function () { stopWarm(); };
+        message.cache = R.exportCache();
+      }
+      message.id = ++warm.next;
+      warm.waiting[message.id] = done;
+      warm.worker.postMessage(message);
+    } catch (e) { warm = null; done(); }
+  }
+  function stopWarm() {
+    if (!warm) return;
+    var waiting = warm.waiting;
+    warm.worker.terminate();
+    warm = null;
+    Object.keys(waiting).forEach(function (k) { waiting[k](); });
+  }
   function runPending() {
     if (!pendingRe) return;
     var ae = document.activeElement;
     if (ae && ae.dataset && ae.dataset.dirty) { pendingRe.timer = setTimeout(runPending, 200); return; }
+    var job = pendingRe;
+    if (!job.warmed && typeof Worker !== 'undefined' && businessActive() && isLargeSchedule()) {
+      setProgressUI(true, 0.5, 'Updating the schedule...');
+      warmCache(function () {
+        if (pendingRe !== job) { if (!pendingRe && !STATE.activeWorker) setProgressUI(false); return; }
+        job.warmed = true;
+        if (!STATE.activeWorker) setProgressUI(false);
+        runPending();
+      });
+      return;
+    }
     flushRecompute();
     renderKeepingFocus();
   }
   function flushRecompute() {
     var p = takePending();
+    if (p && !STATE.activeWorker) setProgressUI(false);
     if (p) recomputePlan(p.rebuild, p.reason);
   }
   /* Re-render the active view without losing focus or scroll position */
@@ -9764,6 +9814,10 @@
       '    } else if (m.task === "BUSINESS") {\n' +
       '      var biz = self.WFM_ROSTER.buildBusinessSchedule(m.dayInputs, m.settings, m.rules);\n' +
       '      self.postMessage({ type: "DONE", result: { built: biz, cache: self.WFM_ROSTER.exportCache() } });\n' +
+      '    } else if (m.task === "WARM") {\n' +
+      '      if (m.cache) self.WFM_ROSTER.prime(m.cache, true);\n' +
+      '      self.WFM_ROSTER.buildBusinessSchedule(m.dayInputs, m.settings, m.rules);\n' +
+      '      self.postMessage({ type: "DONE", id: m.id, cache: self.WFM_ROSTER.newCache() });\n' +
       '    } else if (m.task === "ASSIGN") {\n' +
       '      self.postMessage({ type: "DONE", result: self.WFM_ROSTER.assignRoster(m.input, function(p, lbl) {\n' +
       '        self.postMessage({ type: "PROG", pct: p, label: lbl });\n' +
