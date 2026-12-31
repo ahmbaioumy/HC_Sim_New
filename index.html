@@ -6290,7 +6290,7 @@
     if ((dayInputs || []).some(function (d) { return d.override && d.override.scheduledHC != null; })) return 'This file fixes staff per half hour, so the business schedule cannot be used. The app works as with the switch off.';
     return '';
   }
-  function shiftHours(rules) { return rules.productiveHours.on ? rules.productiveHours.hours : 8; }
+  function shiftHours(rules) { return rules.productiveHours.hours; } // always used with the switch on; default 8
   function offsPerWeek(settings, rules) {
     var v = rules.offDays.on ? rules.offDays.perWeek : (settings.weeklyOffDays != null ? settings.weeklyOffDays : 2);
     return Math.max(0, Math.min(6, Math.floor(v)));
@@ -6315,42 +6315,89 @@
     return new Date(t - ((new Date(t).getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10);
   }
 
-  /* Weekly offs. Target for a Mon-Sun week = sum of daily Net HC x offs / 7, which is HC x offs for a full week and
-   * a fair pro-rata share for a part week. Typed days and closed days are fixed. The other offs go one at a time
-   * to the day that has the most people compared with its demand. */
-  function planOffs(days, offs) {
+  /* Weekly offs. Every day starts with a default Off worked out from the uploaded numbers only. Editing a day never
+   * moves another day's Off; the weekly counter shows what is left to place or what is too many. */
+  function weeksOf(days) {
     var weeks = [], byKey = {};
     days.forEach(function (d, i) {
       var k = isoMonday(d.date) || 'W' + Math.floor(i / 7);
       if (!byKey[k]) { byKey[k] = { start: isoMonday(d.date) || d.date, list: [] }; weeks.push(byKey[k]); }
       byKey[k].list.push(d);
     });
-    return weeks.map(function (w) {
-      var sumNet = 0, fixed = 0, closed = 0, free = [];
-      w.list.forEach(function (d) {
-        if (d.blocked) return;
-        sumNet += d.net;
-        if (d.closed) { d.off = d.net; closed += d.net; }
-        else if (d.typed != null) { d.off = Math.min(d.net, d.typed); fixed += d.off; }
-        else { d.off = 0; free.push(d); }
-      });
-      var target = Math.max(closed, Math.round(sumNet * offs / 7));
-      for (var left = target - closed - fixed; left > 0; left--) {
-        var best = null;
-        for (var j = 0; j < free.length; j++) {
-          var d = free[j];
-          if (d.off >= d.net) continue;
-          if (!best) { best = d; continue; }
-          var a = (d.net - d.off) * best.demand, b = (best.net - best.off) * d.demand;
-          if (a > b || (a === b && d.net - d.off - d.demand > best.net - best.off - best.demand)) best = d;
-        }
-        if (!best) break;
-        best.off++;
+    return weeks;
+  }
+  /* Target for a week = sum of daily Net HC x offs / 7: HC x offs for a full week, a pro-rata share for a part week.
+   * Closed days are all off, so the target is never below them. */
+  function weekTarget(list, offs) {
+    var net = 0, closed = 0;
+    list.forEach(function (d) { if (!d.blocked) { net += d.net; if (d.closed) closed += d.net; } });
+    return Math.max(closed, Math.round(net * offs / 7));
+  }
+  /* Puts `left` offs, one at a time, on the listed day with the most people compared with its work. Returns what did not fit. */
+  function spread(free, left) {
+    for (; left > 0; left--) {
+      var best = null;
+      for (var j = 0; j < free.length; j++) {
+        var d = free[j];
+        if (d.off >= d.net) continue;
+        if (!best) { best = d; continue; }
+        var a = (d.net - d.off) * best.demand, b = (best.net - best.off) * d.demand;
+        if (a > b || (a === b && d.net - d.off > best.net - best.off)) best = d;
       }
-      var total = w.list.reduce(function (n, d) { return n + d.off; }, 0);
-      return { start: w.start, days: w.list.length, total: total, target: target, diff: target - total,
-        closedOver: closed > Math.round(sumNet * offs / 7) };
+      if (!best) break;
+      best.off++;
+    }
+    return left;
+  }
+  /* Work on a day in seconds, straight from the uploaded rows */
+  function workload(inp) {
+    return (inp.intervals || []).reduce(function (n, iv) {
+      return n + Math.max(0, Number(iv.calls) || 0) * Math.max(0, Number(iv.aht) || 0) +
+        Math.max(0, Number(iv.outboundVolume) || 0) * Math.max(0, Number(iv.outboundAHT) || 0);
+    }, 0);
+  }
+  /* The uploaded numbers: planner edits removed. A file with several HC values on a day keeps the HC confirmed for it. */
+  function uploadedDays(dayInputs, settings) {
+    return dayInputs.map(function (d) {
+      var ov = {}, seen = {};
+      (d.intervals || []).forEach(function (iv) { if (iv.hc != null && iv.hc !== '') seen[iv.hc] = true; });
+      if (Object.keys(seen).length > 1 && d.override && d.override.hc != null && !(settings.weeklyRosterHCOverride > 0)) ov.hc = d.override.hc;
+      return Object.assign({}, d, { override: ov });
     });
+  }
+  function defaultOffs(days, offs) {
+    weeksOf(days).forEach(function (w) {
+      var fixed = 0, free = [];
+      w.list.forEach(function (d) {
+        d.off = 0;
+        if (d.blocked) return;
+        if (d.closed) { d.off = d.net; fixed += d.off; } else free.push(d);
+      });
+      spread(free, weekTarget(w.list, offs) - fixed);
+    });
+  }
+  /* Current Offs: closed days all off, typed days as typed, other days their default; never above that day's Net HC */
+  function planOffs(days, offs) {
+    return weeksOf(days).map(function (w) {
+      w.list.forEach(function (d) {
+        d.off = d.blocked ? 0 : d.closed ? d.net : Math.min(d.net, d.typed != null ? d.typed : d.def);
+      });
+      var target = weekTarget(w.list, offs);
+      var total = w.list.reduce(function (n, d) { return n + d.off; }, 0);
+      return { start: w.start, days: w.list.length, total: total, target: target, diff: target - total };
+    });
+  }
+  /* "Place remaining offs" for one week: adds only to days without a typed Off. Returns the new Off per date. */
+  function placeRemaining(built, weekStart) {
+    var changes = {}, left = 0;
+    weeksOf(built.days).forEach(function (w, i) {
+      if (built.weeks[i].start !== weekStart) return;
+      var free = w.list.filter(function (d) { return !d.blocked && !d.closed && d.typed == null; })
+        .map(function (d) { return { date: d.date, net: d.net, off: d.off, demand: d.demand, before: d.off }; });
+      left = spread(free, Math.max(0, built.weeks[i].diff));
+      free.forEach(function (d) { if (d.off > d.before) changes[d.date] = d.off; });
+    });
+    return { changes: changes, left: left };
   }
 
   /* Today's shift start and break logic for a list of day models, asked for exactly `heads` shifts per day */
@@ -6421,16 +6468,31 @@
     var ivSec = eff.intervalSec > 0 ? eff.intervalSec : 1800;
     var base = basePlan(dayInputs, eff), br = base.roster;
     var offs = offsPerWeek(settings, rules);
+    var up = uploadedDays(dayInputs, settings), upBase = basePlan(up, eff);
+    var facts = function (inp, r, ev) {
+      return { date: inp.date, ev: ev, r: r, blocked: Boolean(r.hcBlocked), closed: Boolean(ev.closed), net: r.hcBlocked ? 0 : r.dayPoolHC,
+        demand: workload(inp) };
+    };
+    var start = up.map(function (inp, i) { return facts(inp, upBase.roster.days[i], upBase.evalRes.days[i]); });
+    defaultOffs(start, offs);
     var days = dayInputs.map(function (inp, i) {
-      var r = br.days[i], ev = base.evalRes.days[i];
-      var closed = Boolean(ev.closed), typed = inp.override && inp.override.offCount;
-      return { date: inp.date, ev: ev, r: r, blocked: Boolean(r.hcBlocked), closed: closed, net: r.hcBlocked ? 0 : r.dayPoolHC,
-        demand: r.reqDailyHC || 0, typed: typed == null || closed ? null : Math.max(0, Math.floor(Number(typed))) };
+      var ov = inp.override || {}, ev = base.evalRes.days[i];
+      // Only an HC or Out of HC typed on this day changes its Net HC: an edit elsewhere never does
+      var own = ov.hc != null || ov.outHc != null;
+      var d = facts(inp, br.days[i], ev);
+      if (!own && !d.blocked && !start[i].blocked) {
+        var u = upBase.roster.days[i];
+        d.net = u.dayPoolHC;
+        d.r = Object.assign({}, br.days[i], { grossHC: u.grossHC, outApplied: u.outApplied, hcAssumed: u.hcAssumed });
+      }
+      d.typed = ov.offCount == null || d.closed ? null : Math.max(0, Math.floor(Number(ov.offCount)));
+      d.def = start[i].off;
+      return d;
     });
     var weeks = planOffs(days, offs);
     days.forEach(function (d) { d.heads = d.blocked ? 0 : d.net - d.off; });
 
-    // Shifts can only run past midnight when a listed start time allows it; then the days are solved together
+    // Shifts can run past midnight only when a listed start time allows it
     var durSec = Math.max(1800, Math.round(eff.productiveHours * 3600 / 1800) * 1800);
     var overnight = Boolean(eff.useEligibleStarts) && (eff.eligibleStarts || []).some(function (t) {
       var m = /^(\d{1,2}):(\d{2})$/.exec(String(t));
@@ -6439,56 +6501,59 @@
     var effKey = stable(eff);
     var warnings = br.warnings.filter(function (w) { return /Out of HC is larger|DAILY_POOL|exceeds operating window/.test(w); });
     var noStart = [], uncovered = [];
-    var solved;
     var inputs = dayInputs.map(function (d) {
       var ov = Object.assign({}, d.override || {});
       delete ov.offCount;
       return Object.assign({}, d, { override: ov });
     });
-    if (overnight) {
-      var models = days.map(function (d) { return model(d.ev, d.date, d.heads); });
-      var all = cached('all|' + effKey + '|' + stable(inputs) + '|' + stable(models), function () {
+    // Each day is solved on its own, so an edit never changes another day's shifts. With overnight shifts the app's
+    // builder assumes the night before looks like the same day; the real night before is added below.
+    var solved = days.map(function (d, i) {
+      var dated = overnight && isoMonday(d.date) !== null;
+      // A placeholder date keeps the app's builder on its plain single-day path
+      var m = model(d.ev, dated ? d.date : 'day', d.heads);
+      return cached('day|' + effKey + '|' + stable(inputs[i]) + '|' + stable(m) + '|' + d.r.reqDailyHC, function () {
         return best(function (f) {
-          var r = solve(models.map(function (m, i) { return raised(m, days[i].demand, f); }), eff);
-          return { days: r.days, noStartDays: r.noStartDays, uncoveredHours: r.uncoveredHours };
-        }, function (x) { return planScore(inputs, days.map(function (d) { return d.ev; }), x.days, eff); });
+          var mm = raised(m, d.r.reqDailyHC, f);
+          if (f && mm === m) return null;
+          // Only this weekday (and the night before) counts as open, so the builder has no spare week days to fill
+          var open = [!dated, !dated, !dated, !dated, !dated, !dated, !dated];
+          if (dated) {
+            var dow = (new Date(d.date + 'T00:00:00Z').getUTCDay() + 6) % 7;
+            open[dow] = open[(dow + 6) % 7] = true;
+          }
+          var one = solve([mm], Object.assign({}, eff, { businessDays: open }));
+          return { agents: one.days[0].agents, carryIn: one.days[0].carryIn || [], noStart: one.noStartDays.length > 0, uncovered: one.uncoveredHours,
+            warnings: one.warnings.filter(function (w) { return w.indexOf('cannot fit') >= 0 || w.indexOf('exceeds shift') >= 0; }) };
+        }, function (x) { return planScore([inputs[i]], [d.ev], [x], eff); });
       });
-      solved = all.days.map(function (x) { return { agents: x.agents, carryIn: x.carryIn || [], warnings: [] }; });
-      noStart = all.noStartDays || [];
-      if (all.uncoveredHours) uncovered.push(all.uncoveredHours);
-    } else {
-      solved = days.map(function (d, i) {
-        // A placeholder date keeps the app's builder on its plain single-day path
-        var m = model(d.ev, 'day', d.heads);
-        return cached('day|' + effKey + '|' + stable(inputs[i]) + '|' + stable(m), function () {
-          return best(function (f) {
-            var mm = raised(m, d.demand, f);
-            if (f && mm === m) return null;
-            var one = solve([mm], Object.assign({}, eff, { businessDays: [true, true, true, true, true, true, true] }));
-            return { agents: one.days[0].agents, carryIn: [], noStart: one.noStartDays.length > 0, uncovered: one.uncoveredHours,
-              warnings: one.warnings.filter(function (w) { return w.indexOf('cannot fit') >= 0 || w.indexOf('exceeds shift') >= 0; }) };
-          }, function (x) { return planScore([inputs[i]], [d.ev], [x], eff); });
-        });
-      });
-      solved.forEach(function (x, i) {
-        if (x.noStart && !days[i].closed) noStart.push(days[i].date);
-        if (x.uncovered && uncovered.indexOf(x.uncovered) < 0) uncovered.push(x.uncovered);
-      });
-    }
+    });
+    solved.forEach(function (x, i) {
+      if (x.noStart && !days[i].closed) noStart.push(days[i].date);
+      if (x.uncovered && uncovered.indexOf(x.uncovered) < 0) uncovered.push(x.uncovered);
+    });
 
-    var prevIds = {}, breakProblem = false;
+    var breakProblem = false, prevAgents = [];
+    var ordinal = function (date) { return isoMonday(date) === null ? null : Date.parse(date + 'T00:00:00Z') / 86400000; };
     var outDays = days.map(function (d, i) {
       var x = solved[i], nIv = d.ev.intervals.length;
       if (x.warnings.length) breakProblem = true;
-      var ids = {};
       var agents = x.agents.slice().sort(byShape).map(function (a, n) {
         // Same numbering every day unless shifts cross midnight, where today's and last night's must not share an ID
-        var id = (overnight ? 'D' + (i + 1) + '-' : 'S') + String(n + 1).padStart(3, '0');
-        ids[a.id] = id;
-        return relabel(a, id);
+        return relabel(a, (overnight ? 'D' + (i + 1) + '-' : 'S') + String(n + 1).padStart(3, '0'));
       });
-      var carry = x.carryIn.slice().sort(byShape).map(function (a, n) { return relabel(a, prevIds[a.id] || 'P-' + String(n + 1).padStart(3, '0')); });
-      prevIds = ids;
+      var carry = [];
+      if (i === 0) {
+        // The night before the first day, as the app's builder simulates it
+        var before = overnight && ordinal(d.date) !== null ? new Date((ordinal(d.date) - 1) * 86400000).toISOString().slice(0, 10) : null;
+        if (before && !SC.isClosedDate(before, eff)) carry = x.carryIn.slice().sort(byShape).map(function (a, n) { return relabel(a, 'P-' + String(n + 1).padStart(3, '0')); });
+      } else if (ordinal(d.date) !== null && ordinal(days[i - 1].date) === ordinal(d.date) - 1) {
+        carry = prevAgents.filter(function (a) { return a.endSec > DAY; }).map(function (a) {
+          return { id: a.id, startSec: a.startSec - DAY, endSec: a.endSec - DAY, carryIn: true,
+            breaks: a.breaks.map(function (b) { return { type: b.type, start: b.start - DAY, end: b.end - DAY }; }) };
+        });
+      }
+      prevAgents = agents;
       var cov = SC.coverageFromAgents(agents.concat(carry), nIv, d.ev.openSec, ivSec);
       var short = 0;
       for (var k = 0; k < nIv; k++) if (cov.scheduledHC[k] - cov.breakAgents[k] < d.r.reqCurve[k] - 0.05) short++;
@@ -6515,7 +6580,7 @@
     return {
       roster: roster,
       weeks: weeks,
-      days: days.map(function (d) { return { date: d.date, net: d.net, off: d.off, heads: d.heads, typed: d.typed, closed: d.closed, blocked: d.blocked }; })
+      days: days.map(function (d) { return { date: d.date, net: d.net, off: d.off, heads: d.heads, typed: d.typed, demand: d.demand, closed: d.closed, blocked: d.blocked }; })
     };
   }
 
@@ -6565,7 +6630,7 @@
   function prime(entries) { entries.forEach(function (e) { cache.set(e[0], e[1]); }); }
 
   root.WFM_ROSTER = {
-    exportCache: exportCache, prime: prime,
+    exportCache: exportCache, prime: prime, placeRemaining: placeRemaining,
     blockedReason: blockedReason, shiftHours: shiftHours, offsPerWeek: offsPerWeek, effectiveSettings: effectiveSettings, stable: stable,
     buildBusinessSchedule: buildBusinessSchedule, shiftList: shiftList, weekText: weekText, snapshot: snapshot, readSnapshot: readSnapshot
   };
@@ -7893,34 +7958,56 @@
     updateChrome();
   }
   function currentSnapshot() { return R.snapshot(STATE.dayInputs, STATE.settings, STATE.rosterRules, STATE.business); }
+  /* Why Save is refused right now ('' when it is not) */
+  function unbalancedText() {
+    var bad = STATE.rosterRules.weeklyOffsBalance.on ? STATE.business.weeks.filter(function (w) { return w.diff !== 0; }) : [];
+    return bad.length ? 'Not saved. Weekly offs must balance: ' + bad.map(function (w) {
+      return 'week of ' + w.start + ' has ' + (w.diff > 0 ? w.diff + ' still to place' : (-w.diff) + ' too many');
+    }).join('; ') + '.' : '';
+  }
+  /* Puts a week's missing offs on its best untyped days, as ordinary unsaved edits */
+  function placeOffs(weekStart) {
+    flushRecompute();
+    if (!STATE.business) return;
+    var p = R.placeRemaining(STATE.business, weekStart);
+    var dates = Object.keys(p.changes);
+    if (dates.length) {
+      if (!STATE.placeUndo) STATE.placeUndo = STATE.dayInputs.map(function (d) { return { date: d.date, override: JSON.parse(JSON.stringify(d.override || {})) }; });
+      STATE.dayInputs.forEach(function (d) { if (p.changes[d.date] != null) d.override = Object.assign({}, d.override, { offCount: p.changes[d.date] }); });
+      recomputePlan(true, 'Remaining offs placed');
+    }
+    renderActiveView();
+    if (p.left > 0) showNotice(p.left + ' off' + (p.left === 1 ? '' : 's') + ' could not be placed: every other day in that week has a typed Off or no one left.', 'warn');
+  }
   function saveSchedule() {
     flushRecompute();
     if (!STATE.business || STATE.evalRes.hcBlocked) return false;
-    var bad = STATE.rosterRules.weeklyOffsBalance.on ? STATE.business.weeks.filter(function (w) { return w.diff !== 0; }) : [];
-    if (bad.length) {
-      STATE.saveRefused = 'Not saved. Weekly offs must balance: ' + bad.map(function (w) {
-        return 'week of ' + w.start + ' has ' + (w.diff > 0 ? w.diff + ' still to place' : (-w.diff) + ' too many');
-      }).join('; ') + '.';
-      showNotice(STATE.saveRefused, 'err');
+    if (unbalancedText()) {
+      STATE.saveRefused = true;
+      document.getElementById('global-notice').classList.add('hidden');
       renderActiveView();
       return false;
     }
-    STATE.saveRefused = '';
+    STATE.saveRefused = false;
+    STATE.placeUndo = null;
     STATE.approved = currentSnapshot();
     showNotice('Schedule saved and approved.', 'ok');
     renderActiveView();
     return true;
   }
+  /* Back to the last saved numbers; before the first Save, back to the numbers before "Place remaining offs" */
   function cancelSchedule() {
     flushRecompute();
-    if (!STATE.approved) return;
+    var source = STATE.approved ? STATE.approved.overrides : STATE.placeUndo;
+    if (!source) return;
     var by = {};
-    STATE.approved.overrides.forEach(function (o) { by[o.date] = o.override; });
+    source.forEach(function (o) { by[o.date] = o.override; });
     STATE.dayInputs.forEach(function (d) { if (by[d.date]) d.override = JSON.parse(JSON.stringify(by[d.date])); });
-    STATE.saveRefused = '';
-    recomputePlan(true, 'Daily Planner went back to the saved numbers');
-    var same = STATE.business && currentSnapshot().key === STATE.approved.key;
-    showNotice(same ? 'Back to the saved numbers.' : 'Day numbers are back. Settings changed since you saved, so save again to approve.', same ? 'ok' : 'warn');
+    STATE.saveRefused = false;
+    STATE.placeUndo = null;
+    recomputePlan(true, STATE.approved ? 'Daily Planner went back to the saved numbers' : 'Placed offs removed');
+    var same = !STATE.approved || (STATE.business && currentSnapshot().key === STATE.approved.key);
+    showNotice(!STATE.approved ? 'Placed offs removed.' : same ? 'Back to the saved numbers.' : 'Day numbers are back. Settings changed since you saved, so save again to approve.', same ? 'ok' : 'warn');
     renderActiveView();
   }
   function saveIcon() {
@@ -7932,7 +8019,8 @@
   /* Save / Cancel, weekly offs counter and result state shown above the Daily Planner table */
   function buildBusinessBar(isBlocked) {
     var saved = Boolean(STATE.approved && currentSnapshot().key === STATE.approved.key);
-    if (saved) STATE.saveRefused = '';
+    var refused = !saved && STATE.saveRefused ? unbalancedText() : '';
+    if (!refused) STATE.saveRefused = false;
     var save = el('button', { type: 'button', class: 'btn btn-sm' + (saved ? '' : ' btn-primary'), id: 'planner-save', title: 'Save (approve) this schedule',
       'aria-label': 'Save', disabled: isBlocked, onclick: saveSchedule }, [saveIcon()]);
     var stale = !STATE.simRes || STATE.simOutdated;
@@ -7940,13 +8028,16 @@
       el('div', { class: 'row', style: 'margin:6px 0' }, [
         save,
         el('span', { id: 'planner-save-state', class: saved ? 'st-met' : 'st-miss', text: saved ? 'Saved (approved)' : 'Unsaved changes' }),
-        el('button', { type: 'button', class: 'btn btn-sm btn-ghost', id: 'planner-cancel', disabled: saved || !STATE.approved,
-          title: 'Go back to the last saved numbers', onclick: cancelSchedule }, ['Cancel']),
+        el('button', { type: 'button', class: 'btn btn-sm btn-ghost', id: 'planner-cancel', disabled: saved || !(STATE.approved || STATE.placeUndo),
+          title: STATE.approved ? 'Go back to the last saved numbers' : 'Remove the placed offs', onclick: cancelSchedule }, ['Cancel']),
+        refused ? el('span', { id: 'planner-refused', class: 'st-miss', role: 'alert', text: refused }) : null,
         stale ? el('span', { id: 'planner-stale', style: 'color:#F2A900;', text: STATE.simRes ? 'Out of date, run the simulation' : 'Run the simulation to see results' }) : null
       ]),
-      STATE.saveRefused ? el('div', { class: 'notice notice-err', id: 'planner-refused', text: STATE.saveRefused }) : null,
       el('div', { id: 'offs-counter', style: 'margin:6px 0;max-height:9em;overflow:auto' }, STATE.business.weeks.map(function (w) {
-        return el('div', { class: w.diff === 0 ? 'muted' : 'st-miss', text: 'Week of ' + w.start + ' · ' + R.weekText(w) });
+        return el('div', { class: 'row', style: 'margin:2px 0' }, [
+          el('span', { class: w.diff === 0 ? 'muted' : 'st-miss', text: 'Week of ' + w.start + ' · ' + R.weekText(w) }),
+          w.diff > 0 ? el('button', { type: 'button', class: 'btn btn-sm', 'data-place': w.start, disabled: isBlocked, onclick: function () { placeOffs(w.start); } }, ['Place remaining offs']) : null
+        ]);
       }))
     ]);
   }
@@ -7989,7 +8080,7 @@
     STATE.modelValidation = DT.validateDayInputsForModel(rep.dayInputs, STATE.settings.model);
     STATE.dayInputs = rep.dayInputs;
     STATE.baseDayInputs = cloneDays(rep.dayInputs);
-    STATE.approved = null; STATE.todayStash = null; STATE.saveRefused = '';
+    STATE.approved = null; STATE.todayStash = null; STATE.saveRefused = false; STATE.placeUndo = null;
     STATE.roster = null;
     STATE.baselineRoster = null;
     STATE.simRes = null;
@@ -9102,7 +9193,7 @@
             STATE.baseDayInputs = cloneDays(rep.dayInputs);
             STATE.modelValidation = DT.validateDayInputsForModel(rep.dayInputs, STATE.settings.model);
             STATE.roster = null; STATE.baselineRoster = null; STATE.simRes = null; STATE.bestOfN = null;
-            STATE.approved = null; STATE.todayStash = null; STATE.saveRefused = '';
+            STATE.approved = null; STATE.todayStash = null; STATE.saveRefused = false; STATE.placeUndo = null;
             STATE.selectedDayIdx = 0;
             STATE.tablePages = {};
             recomputePlan(true, 'New CSV data imported');
@@ -9359,7 +9450,7 @@
         el('span', { class: 'muted', text: 'Set business hours, off-day rules, break count, and break durations.' })
       ]),
       el('div', { class: 'grid grid-4' }, [
-        numField('Productive hours / shift', 'productiveHours', null, 0.5, null, 2, 12),
+        numField('Productive hours / shift' + (STATE.rosterRules.enabled ? ' (used only when the switch is Off)' : ''), 'productiveHours', null, 0.5, null, 2, 12),
         numField('Weekly off days', 'weeklyOffDays', null, 1, 'Max work days W = min(7 − off, open days).', 0, 6),
         numField('Min rest between shifts (h)', 'minRestHours', null, 0.5, 'From the end of one shift to the start of the next. 0 = no rule.', 0, 16),
         numField('Max consecutive working days', 'maxConsecutiveDays', null, 1, 'Counted across week boundaries.', 1, 31),
@@ -9418,7 +9509,7 @@
           var apply = function () {
             if (STATE.rosterRules.enabled !== value) {
               STATE.rosterRules.enabled = value;
-              STATE.saveRefused = '';
+              STATE.saveRefused = false; STATE.placeUndo = null;
               if (STATE.dayInputs.length) recomputePlan(true, 'Roster & Schedule Constraints switched ' + label.toLowerCase());
             }
             renderActiveView();
@@ -9447,10 +9538,23 @@
         ? el('div', { class: 'notice notice-warn', id: 'business-blocked', text: R.blockedReason(STATE.dayInputs, STATE.settings) }) : null,
       on ? el('p', { class: 'panel-sub', id: 'roster-rules-pending', text: 'The Daily Planner is now a business schedule: numbers only, nobody is named. Shifts are ' + R.shiftHours(STATE.rosterRules) +
         ' hours. Best-of-N is not applicable. More rules will be added later.' }) : null,
+      on ? el('label', { class: 'row', style: 'margin-bottom:8px' }, [
+        el('span', { text: 'Productive shift (hours)' }),
+        el('input', { type: 'number', id: 'rules-shift-hours', min: 2, max: 12, step: 0.5, style: 'width:90px', value: STATE.rosterRules.productiveHours.hours, onchange: function (e) {
+          var v = readNumber(e.target);
+          if (v !== null) {
+            var next = JSON.parse(JSON.stringify(STATE.rosterRules));
+            next.productiveHours.hours = Math.round(v * 2) / 2;
+            STATE.rosterRules = sanitizeRosterRules(next);
+            if (STATE.dayInputs.length) recomputePlan(true, 'Productive shift changed');
+          }
+          renderSettings();
+        } })
+      ]) : null,
       el('label', { class: 'row', style: on ? '' : 'opacity:.5' }, [
         el('input', { type: 'checkbox', id: 'weekly-offs-balance', checked: STATE.rosterRules.weeklyOffsBalance.on, disabled: !on, onchange: function (e) {
           STATE.rosterRules.weeklyOffsBalance.on = e.target.checked;
-          STATE.saveRefused = '';
+          STATE.saveRefused = false; STATE.placeUndo = null;
         } }),
         el('span', { text: 'Weekly offs must balance (Save is refused until every week balances)' })
       ])
@@ -10345,7 +10449,7 @@
           el('h2', { class: 'panel-title', text: 'Daily Planner' + (STATE.roster && STATE.roster.hcAssumed ? ' (HC assumed)' : '') }),
           el('p', { class: 'panel-sub', text: biz
             ? 'Business schedule: numbers only, nobody is named yet. Change numbers, run the simulation, then Save. Shifts are ' + R.shiftHours(STATE.rosterRules) +
-              ' hours. An empty Off box is filled for you (grey number); typed numbers never move.'
+              ' hours. Grey Off numbers are the starting plan. Changing one day never changes another day.'
             : 'Net HC = HC − Out of HC = Off + Sched = Off + Abs + Shrink + Avail (breaks excl. from shrinkage). Negative Gap = shortage (not auto-filled). Editing HC, Out of HC or Off rebuilds the weekly roster.' })
         ]),
         el('div', { class: 'row' }, [
@@ -11785,7 +11889,7 @@
     STATE.rosterRules = sanitizeRosterRules(cfg.rosterRules);
     STATE.display = sanitizeDisplay(cfg.display);
     STATE.approved = R.readSnapshot(cfg.approved);
-    STATE.saveRefused = '';
+    STATE.saveRefused = false; STATE.placeUndo = null;
     if (cfg.dayInputs && Array.isArray(cfg.dayInputs)) {
       STATE.todayStash = null;
       STATE.dayInputs = cfg.dayInputs;
@@ -13187,12 +13291,44 @@
         return heads(b) && b.weeks[0].total === 40 && b.weeks[0].target === 40 && b.weeks[1].target === 11 &&
           b.roster.days.every(function (d) { return d.agents.every(function (a) { return a.endSec - a.startSec === 28800; }); });
       });
+      yes('BUS 09', 'Editing a day keeps every other day\'s Off and shifts; the counter shows what is missing', function () {
+        var shifts = function (b, i) { return JSON.stringify(b.roster.days[i].agents); };
+        var x = days(20), a = build(x);
+        x[1].override = { offCount: 0, hc: 24, shrinkage: 0.25, absenteeism: 0.1, outHc: 1 };
+        var b = build(x);
+        var others = a.days.every(function (d, i) { return i === 1 || (b.days[i].off === d.off && shifts(b, i) === shifts(a, i)); });
+        return others && b.weeks[0].total === a.weeks[0].total - a.days[1].off && b.weeks[0].diff === b.weeks[0].target - b.weeks[0].total && b.weeks[0].diff > 0 &&
+          (delete x[1].override.offCount, build(x).days[1].off === a.days[1].off);
+      });
+      yes('BUS 10', 'Place remaining offs adds only to untyped days and balances the week', function () {
+        var x = days(20);
+        x[3].override.offCount = 1;
+        var a = build(x), p = R.placeRemaining(a, a.weeks[0].start);
+        var onlyUntyped = !(x[3].date in p.changes);
+        x.forEach(function (d) { if (p.changes[d.date] != null) d.override.offCount = p.changes[d.date]; });
+        var b = build(x);
+        var y = days(20).slice(0, 7);
+        y.forEach(function (d) { d.override.offCount = 0; });
+        var none = R.placeRemaining(build(y), build(y).weeks[0].start);
+        return a.weeks[0].diff > 0 && onlyUntyped && p.left === 0 && b.weeks[0].diff === 0 && none.left === 40 && Object.keys(none.changes).length === 0;
+      });
+      yes('BUS 11', 'Shift length is the panel value, 8 h by default, with no tick needed', function () {
+        var r = UI.sanitizeRosterRules({ enabled: true, productiveHours: { hours: 9 } });
+        var len = function (b) { var a = b.roster.days[0].agents[0]; return (a.endSec - a.startSec) / 3600; };
+        return len(build(days(20))) === 8 && len(build(days(20), set, r)) === 9;
+      });
+      yes('BUS 12', 'Offs per week recomputes untyped days only', function () {
+        var x = days(20);
+        x[1].override.offCount = 7;
+        var b = build(x, Object.assign({}, set, { weeklyOffDays: 1 }));
+        return b.days[1].off === 7 && b.weeks[0].target === 20 && b.weeks[0].total === 20 + 7 - build(days(20), Object.assign({}, set, { weeklyOffDays: 1 })).days[1].off;
+      });
       yes('BUS 02', 'Typed Off numbers never move and typing order does not matter', function () {
         var x = days(20), y = days(20);
         x[1].override.offCount = 9; x[5].override.offCount = 0; x[2].override.hc = 17;
         y[2].override.hc = 17; y[5].override.offCount = 0; y[1].override.offCount = 9;
         var a = build(x), b = build(y);
-        return a.days[1].off === 9 && a.days[5].off === 0 && heads(a) && a.roster.signature === b.roster.signature && a.weeks[0].diff === 0;
+        return a.days[1].off === 9 && a.days[5].off === 0 && heads(a) && a.roster.signature === b.roster.signature;
       });
       yes('BUS 03', 'A day with no calls takes offs first', function () {
         var b = build(days(20));
