@@ -7271,6 +7271,57 @@
     };
   }
 
+  /* Roster & Schedule Constraints (SPEC sections 1b-3 and Ramadan). Kept apart from `settings`, so the
+   * plan, roster, Erlang and simulation code never see it. `enabled` is the master switch; each rule has `on`.
+   * Numbers are {d: default, min, max}; `int` rounds; `list` allows only those values. */
+  var ROSTER_RULE_SPEC = {
+    startStep: { minutes: { d: 30, list: [15, 30, 60] } },
+    shiftWindow: { earliestStart: { d: '05:00', time: true }, latestEnd: { d: '03:00', time: true } }, // an end at or before the start is next day
+    productiveHours: { hours: { d: 8, min: 2, max: 12 } },
+    minRest: { hours: { d: 10, min: 0, max: 16 } },
+    maxConsecutive: { days: { d: 6, min: 1, max: 31, int: true } },
+    offDays: { perWeek: { d: 2, min: 0, max: 6, int: true } },
+    femaleWindow: { start: { d: '07:00', time: true }, end: { d: '22:00', time: true } },
+    weeklyGap: { beforeHours: { d: 3, min: 0, max: 12 }, afterHours: { d: 3, min: 0, max: 12 } },
+    weeklyOffsBalance: {},
+    overnight: { startTime: { d: '00:00', time: true }, minHeads: { d: 10, min: 0, max: 500, int: true } },
+    ramadan: { from: { d: '', date: true }, to: { d: '', date: true }, hours: { d: 6, min: 2, max: 12 } }
+  };
+  function cleanRuleValue(v, f) {
+    if (f.list) return f.list.indexOf(v) >= 0 ? v : f.d;
+    if (f.time) {
+      var t = typeof v === 'string' ? /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(v) : null;
+      return t ? (t[1].length < 2 ? '0' : '') + t[1] + ':' + t[2] : f.d;
+    }
+    if (f.date) {
+      if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return f.d;
+      var ms = Date.parse(v + 'T00:00:00Z');
+      return isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === v ? v : f.d;
+    }
+    if (typeof v !== 'number' || !isFinite(v)) return f.d;
+    v = Math.min(f.max, Math.max(f.min, v));
+    return f.int ? Math.round(v) : v;
+  }
+  /* Always returns a complete object: missing keys get defaults, bad values are clamped, unknown keys are dropped */
+  function sanitizeRosterRules(src) {
+    var obj = function (o) { return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; };
+    src = obj(src);
+    var out = { enabled: src.enabled === true };
+    Object.keys(ROSTER_RULE_SPEC).forEach(function (rule) {
+      var given = obj(src[rule]), fields = ROSTER_RULE_SPEC[rule];
+      out[rule] = { on: given.on === true };
+      Object.keys(fields).forEach(function (k) { out[rule][k] = cleanRuleValue(given[k], fields[k]); });
+    });
+    // The female window is inside one day, and Ramadan cannot end before it starts
+    var fw = out.femaleWindow;
+    if (fw.end <= fw.start) { fw.start = ROSTER_RULE_SPEC.femaleWindow.start.d; fw.end = ROSTER_RULE_SPEC.femaleWindow.end.d; }
+    if (out.ramadan.from && out.ramadan.to && out.ramadan.to < out.ramadan.from) out.ramadan.to = out.ramadan.from;
+    return out;
+  }
+  function getDefaultRosterRules() { return sanitizeRosterRules(null); }
+  /* Screen choices only; they never change a number */
+  function sanitizeDisplay(src) { return { showErlangPlan: Boolean(src && src.showErlangPlan === true) }; }
+
   /* Application State (strictly in-memory: NO localStorage / sessionStorage / indexedDB) */
   var STATE = {
     view: 'results',
@@ -7301,6 +7352,8 @@
     calc: getDefaultCalc(),
     settings: getDefaultSettings(),
     resultsSource: 'PLAN',
+    rosterRules: getDefaultRosterRules(),
+    display: sanitizeDisplay(null),
     heatMetric: null,
     patienceMinutes: false,
     modelValidation: null,
@@ -7351,6 +7404,8 @@
     STATE.schedCompliance = { week: 'ALL', status: 'ALL', query: '' };
     STATE.calc = getDefaultCalc();
     STATE.settings = getDefaultSettings();
+    STATE.rosterRules = getDefaultRosterRules();
+    STATE.display = sanitizeDisplay(null);
     STATE.modelValidation = null;
     STATE.testResults = null;
     STATE.vbaAudit = null;
@@ -8072,7 +8127,8 @@
     var sim = STATE.simRes, run = sim && sim.run;
     var blocked = Boolean(!STATE.evalRes || STATE.evalRes.hcBlocked || (STATE.roster && STATE.roster.hcBlocked));
     var now = { settings: STATE.settings, evalRes: STATE.evalRes, reqHC: STATE.roster ? STATE.roster.reqWeeklyHC : null, rosterHC: STATE.roster ? STATE.roster.rosterHC : null };
-    src = (src || STATE.resultsSource) === 'SIM' && sim && !blocked ? 'SIM' : 'PLAN';
+    // With the Erlang plan hidden, the tab always asks for the simulation, whatever was picked before
+    src = (src || (STATE.display.showErlangPlan ? STATE.resultsSource : 'SIM')) === 'SIM' && sim && !blocked ? 'SIM' : 'PLAN';
     var ctx = src === 'SIM' && run ? run : now;
     // A run that no longer matches the current plan is never set beside current plan figures
     var valid = sim && !blocked && (src === 'SIM' || !STATE.simOutdated) ? sim : null;
@@ -8699,6 +8755,10 @@
         el('label', { class: 'check-row', title: 'Breaks are always paid and included inside productive shift hours.' }, [
           el('input', { type: 'checkbox', checked: true, disabled: true, onchange: function (e) { e.target.checked = true; s.paidBreaks = true; } }),
           'Breaks included inside productive shift hours (always paid)'
+        ]),
+        el('label', { class: 'check-row', title: 'Off: Results show simulated figures only. On: adds the Simulated / Plan switch back. No number changes.' }, [
+          el('input', { type: 'checkbox', id: 'show-erlang-plan', checked: STATE.display.showErlangPlan, onchange: function (e) { STATE.display.showErlangPlan = e.target.checked; } }),
+          'Show Erlang plan'
         ])
       ]),
       el('div', { class: 'grid grid-4' }, [
@@ -8839,6 +8899,8 @@
       buildEligibleStartsPanel(s)
     ]));
 
+    root.appendChild(buildRosterSwitchPanel());
+
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('h2', { class: 'panel-title', text: 'Simulation & Best-of-N Parameters' }),
@@ -8873,6 +8935,27 @@
         el('span', { class: 'field-hint', text: 'On by default. Runs the 3-stage CRN optimizer before the simulation; applies the winner only if it beats Baseline outside noise (slower; Cancel stops it).' })
       ])
     ]));
+  }
+
+  /* Master switch of the new roster rules. Changing it never recalculates anything. */
+  function buildRosterSwitchPanel() {
+    var on = STATE.rosterRules.enabled;
+    var btn = function (value, label) {
+      return el('button', { type: 'button', class: on === value ? 'active' : '', 'data-rules': label, 'aria-pressed': String(on === value),
+        onclick: function () {
+          STATE.rosterRules.enabled = value;
+          renderSettings();
+          document.querySelector('#roster-rules-switch button[data-rules="' + label + '"]').focus({ preventScroll: true });
+        } }, [label]);
+    };
+    return el('div', { class: 'panel', id: 'roster-rules-panel' }, [
+      el('div', { class: 'panel-head' }, [
+        el('h2', { class: 'panel-title', text: 'Roster & Schedule Constraints' }),
+        el('div', { class: 'seg', id: 'roster-rules-switch', role: 'group', 'aria-label': 'Roster & Schedule Constraints' }, [btn(false, 'Off'), btn(true, 'On')])
+      ]),
+      el('p', { class: 'panel-sub', text: 'Turns the extra roster and schedule rules on or off; when off, the app works as it always has.' }),
+      on ? el('p', { class: 'panel-sub', id: 'roster-rules-pending', text: 'The rules are being added step by step, so results do not change yet.' }) : null
+    ]);
   }
 
   /* =========================================================================
@@ -9183,7 +9266,10 @@
     var selDay = days[selIdx];
     var selRow = vm.days[selIdx];
 
-    if (STATE.resultsOutdated || (STATE.simOutdated && STATE.simRes)) {
+    var showPlan = STATE.display.showErlangPlan;
+    var awaitingRun = !showPlan && !isSim; // no simulated figures to show yet
+
+    if (!awaitingRun && (STATE.resultsOutdated || (STATE.simOutdated && STATE.simRes))) {
       root.appendChild(el('div', { class: 'outdated-banner' }, [
         el('div', null, [
           el('strong', { style: 'color:#F2A900;margin-right:8px;', text: 'OUT OF DATE' }),
@@ -9215,12 +9301,25 @@
       root.appendChild(el('div', { class: 'notice notice-warn', text: closedDays.length + ' closed business day(s) have no staff, and their ' + fmtNum(closedDays.reduce(function (n, d) { return n + d.closedCalls; }, 0), 0) + ' uploaded calls are excluded: ' + closedDays.map(function (d) { return d.date; }).join(', ') + '.' }));
     }
 
+    if (awaitingRun) {
+      root.appendChild(el('div', { class: 'panel', id: 'results-run-first' }, [
+        el('h2', { class: 'panel-title', text: 'Run the simulation' }),
+        el('p', { class: 'muted', text: isHcBlocked
+          ? 'Resolve the HC question above, then run the simulation to see results.'
+          : 'Results show simulated figures, and there is no simulation run yet.' }),
+        el('div', { class: 'row' }, [
+          el('button', { class: 'btn btn-primary btn-sm', disabled: isHcBlocked, onclick: function () { runSimAsync(false); } }, ['Run Simulation'])
+        ])
+      ]));
+      return;
+    }
+
     // Source switch: every number below follows it
     var segBtn = function (key, label, disabled, title) {
       return el('button', { type: 'button', class: src === key ? 'active' : '', disabled: disabled, title: title || '', 'data-source': key,
         onclick: function () { STATE.resultsSource = key; renderResults(); } }, [label]);
     };
-    root.appendChild(el('div', { class: 'row source-switch' }, [
+    if (showPlan) root.appendChild(el('div', { class: 'row source-switch' }, [
       el('span', { class: 'muted', text: 'Source of every number on this tab:' }),
       el('div', { class: 'seg' }, [
         segBtn('SIM', 'Simulated', !STATE.simRes || isHcBlocked, !STATE.simRes ? 'Run a simulation first' : ''),
@@ -10892,7 +10991,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, VBA 01–12)' }),
+          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, SW 01–07, VBA 01–12)' }),
           el('p', { class: 'panel-sub', text: 'Every test executes live kernel, DES, roster, scheduler, and VBA reference port functions. No hardcoded results.' })
         ]),
         el('button', { class: 'btn btn-primary btn-sm', onclick: function () {
@@ -11159,6 +11258,25 @@
     return rejected;
   }
 
+  /* Apply a parsed config file. The new objects are always replaced, so a file without them loads as
+   * switch Off with defaults and nothing is inherited from this session. Returns rejected setting names. */
+  function applyImportedConfig(cfg) {
+    var rejected = cfg.settings ? applyImportedSettings(cfg.settings) : [];
+    STATE.settings.paidBreaks = true;
+    STATE.rosterRules = sanitizeRosterRules(cfg.rosterRules);
+    STATE.display = sanitizeDisplay(cfg.display);
+    if (cfg.dayInputs && Array.isArray(cfg.dayInputs)) {
+      STATE.dayInputs = cfg.dayInputs;
+      STATE.baseDayInputs = cloneDays(cfg.dayInputs);
+      STATE.roster = null; STATE.baselineRoster = null;
+      recomputePlan(true);
+    }
+    return rejected;
+  }
+  function buildConfigExport() {
+    return JSON.stringify({ settings: STATE.settings, dayInputs: STATE.dayInputs, rosterRules: STATE.rosterRules, display: STATE.display }, null, 2);
+  }
+
   var cfgInput = document.getElementById('config-json-input');
   document.getElementById('btn-side-import-config').addEventListener('click', function () {
     cfgInput.click();
@@ -11169,14 +11287,7 @@
     r.onload = function (ev) {
       try {
         var cfg = JSON.parse(String(ev.target.result || '{}'));
-        var rejected = cfg.settings ? applyImportedSettings(cfg.settings) : [];
-        STATE.settings.paidBreaks = true;
-        if (cfg.dayInputs && Array.isArray(cfg.dayInputs)) {
-          STATE.dayInputs = cfg.dayInputs;
-          STATE.baseDayInputs = cloneDays(cfg.dayInputs);
-          STATE.roster = null; STATE.baselineRoster = null;
-          recomputePlan(true);
-        }
+        var rejected = applyImportedConfig(cfg);
         if (rejected.length > 0) showNotice('Configuration imported, but invalid values were ignored: ' + rejected.join(', ') + '.', 'warn');
         else showNotice('Configuration JSON imported successfully.', 'ok');
         renderActiveView();
@@ -11188,7 +11299,7 @@
     e.target.value = '';
   });
   document.getElementById('btn-side-export-config').addEventListener('click', function () {
-    downloadText('queuelab-config.json', JSON.stringify({ settings: STATE.settings, dayInputs: STATE.dayInputs }, null, 2), 'application/json');
+    downloadText('queuelab-config.json', buildConfigExport(), 'application/json');
   });
   document.getElementById('btn-side-reset-config').addEventListener('click', function () {
     resetAllAppState();
@@ -11219,7 +11330,7 @@
     return { whileTyping: seen.join('|'), committed: shown };
   }
 
-  window.WFM_UI = { totalShrinkParts: totalShrinkParts, totalShrinkTip: totalShrinkTip, renderPlanner: renderPlanner, buildResultsCSV: buildResultsCSV, resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState };
+  window.WFM_UI = { totalShrinkParts: totalShrinkParts, totalShrinkTip: totalShrinkTip, renderPlanner: renderPlanner, buildResultsCSV: buildResultsCSV, resultsContext: resultsContext, buildResultsModel: buildResultsModel, patienceWarnings: patienceWarnings, computeReplayState: computeReplayState, buildPagedTable: buildPagedTable, probeNumberBox: probeNumberBox, getDefaultSettings: getDefaultSettings, fmtClockHMS: fmtClockHMS, buildWorkerSource: buildWorkerSource, buildScenarioEval: buildScenarioEval, applyImportedSettings: applyImportedSettings, parseEligibleStartsCSV: parseEligibleStartsCSV, state: STATE, switchView: switchView, loadSampleDataset: loadSampleDataset, resetAll: resetAllAppState, getDefaultRosterRules: getDefaultRosterRules, sanitizeRosterRules: sanitizeRosterRules, applyImportedConfig: applyImportedConfig, buildConfigExport: buildConfigExport };
   loadSampleDataset(false);
   switchView('results');
 })();
@@ -12335,11 +12446,13 @@
       var simOf = function (p, extra) { return D.runSimulation(p.ev.days, Object.assign({}, p.s, extra || {})); };
       // Run fn with a temporary app state, then put everything back
       var withState = function (vals, fn) {
-        var keys = ['evalRes', 'roster', 'simRes', 'simOutdated', 'resultsOutdated', 'settings', 'resultsSource', 'scenarioSimRes', 'dayInputs', 'selectedDayIdx', 'heatMetric'];
+        var keys = ['evalRes', 'roster', 'simRes', 'simOutdated', 'resultsOutdated', 'settings', 'resultsSource', 'scenarioSimRes', 'dayInputs', 'selectedDayIdx', 'heatMetric', 'display', 'rosterRules'];
         var keep = {};
         keys.forEach(function (k) { keep[k] = st[k]; });
         try {
-          Object.assign(st, { roster: null, scenarioSimRes: null, simOutdated: false, resultsOutdated: false, selectedDayIdx: 0, heatMetric: null }, vals);
+          // The older Results tests read the Plan view, so they run with the Erlang plan shown
+          Object.assign(st, { roster: null, scenarioSimRes: null, simOutdated: false, resultsOutdated: false, selectedDayIdx: 0, heatMetric: null,
+            display: { showErlangPlan: true }, rosterRules: UI.getDefaultRosterRules() }, vals);
           return fn();
         } finally { keys.forEach(function (k) { st[k] = keep[k]; }); }
       };
@@ -12443,6 +12556,84 @@
           UI.switchView('selftest');
           return out;
         });
+      });
+
+      // ---- SW 01-07: master switch, rule settings, config files, hidden Erlang plan ----
+      var view = function () { return document.getElementById('view-results'); };
+      var count = function (sel) { return view().querySelectorAll(sel).length; };
+      var keepSettings = function (fn) {
+        return withState({ settings: Object.assign({}, st.settings), dayInputs: st.dayInputs }, fn);
+      };
+      res('SW 01', 'Defaults: master switch off, every rule unticked, values as agreed, Erlang plan hidden', 'false,0,30|05:00|03:00|8|10|6|2|07:00|22:00|3|3|00:00|10|6,false', function () {
+        var r = UI.getDefaultRosterRules();
+        var ticked = Object.keys(r).filter(function (k) { return k !== 'enabled' && r[k].on !== false; }).length;
+        var v = [r.startStep.minutes, r.shiftWindow.earliestStart, r.shiftWindow.latestEnd, r.productiveHours.hours, r.minRest.hours, r.maxConsecutive.days, r.offDays.perWeek,
+          r.femaleWindow.start, r.femaleWindow.end, r.weeklyGap.beforeHours, r.weeklyGap.afterHours, r.overnight.startTime, r.overnight.minHeads, r.ramadan.hours].join('|');
+        var shown = keepSettings(function () { UI.applyImportedConfig({}); return st.display.showErlangPlan; });
+        return [r.enabled, ticked, v, shown].join(',');
+      });
+      res('SW 02', 'Bad rule values are clamped or reset to default; unknown keys are dropped', 'false,false,30,05:00,12,0,31,2,07:00-22:00,12,500,,2027-03-01', function () {
+        var r = UI.sanitizeRosterRules({ enabled: 'yes', junk: 1, minRest: { on: 1, hours: -4 }, startStep: { minutes: 20 }, shiftWindow: { earliestStart: '25:00' },
+          productiveHours: { hours: 99 }, maxConsecutive: { days: 400 }, offDays: { perWeek: 'x' }, femaleWindow: { start: '23:00', end: '06:00' },
+          weeklyGap: { beforeHours: 30 }, overnight: { minHeads: 1e9 }, ramadan: { from: '2027-02-30', to: '2027-03-01' } });
+        return [r.enabled, r.minRest.on || 'junk' in r, r.startStep.minutes, r.shiftWindow.earliestStart, r.productiveHours.hours, r.minRest.hours, r.maxConsecutive.days, r.offDays.perWeek,
+          r.femaleWindow.start + '-' + r.femaleWindow.end, r.weeklyGap.beforeHours, r.overnight.minHeads, r.ramadan.from, r.ramadan.to].join(',');
+      });
+      res('SW 03', 'Config export and import keep the switch, the rule values and Show Erlang plan', 'true,true', function () {
+        var rules = UI.sanitizeRosterRules({ enabled: true, minRest: { on: true, hours: 12 }, ramadan: { on: true, from: '2027-02-08', to: '2027-03-09' } });
+        return withState({ settings: Object.assign({}, st.settings), dayInputs: [], rosterRules: rules, display: { showErlangPlan: true } }, function () {
+          var file = UI.buildConfigExport();
+          st.rosterRules = UI.getDefaultRosterRules(); st.display = { showErlangPlan: false };
+          var cfg = JSON.parse(file);
+          delete cfg.dayInputs; // keeps the live plan untouched
+          UI.applyImportedConfig(cfg);
+          return [JSON.stringify(st.rosterRules) === JSON.stringify(rules), st.display.showErlangPlan].join(',');
+        });
+      });
+      res('SW 04', 'A config without the new keys, loaded while the switch is on, gives switch off and defaults', 'true,false,true,false', function () {
+        var rules = UI.sanitizeRosterRules({ enabled: true, minRest: { on: true, hours: 12 } });
+        return withState({ settings: Object.assign({}, st.settings), rosterRules: rules, display: { showErlangPlan: true } }, function () {
+          UI.applyImportedConfig({ settings: {} });
+          var same = JSON.stringify(st.rosterRules) === JSON.stringify(UI.getDefaultRosterRules());
+          var first = [same, st.display.showErlangPlan].join(',');
+          UI.applyImportedConfig({ rosterRules: { enabled: true } });
+          return [first, st.rosterRules.enabled, st.rosterRules.minRest.on].join(',');
+        });
+      });
+      res('SW 05', 'Erlang plan hidden, no run yet: Results ask for a run and show no switch, figures or tables', '1,0,0,0', function () {
+        var p = mk();
+        return withState({ evalRes: p.ev, settings: p.s, simRes: null, dayInputs: p.days, resultsSource: 'PLAN', display: { showErlangPlan: false } }, function () {
+          UI.switchView('results');
+          var out = [count('#results-run-first'), count('.source-switch'), count('.kpi-grid'), count('table')].join(',');
+          UI.switchView('selftest');
+          return out;
+        });
+      });
+      res('SW 06', 'Erlang plan hidden: Results and CSV use the simulation even if Plan was picked; Show Erlang plan brings the switch and Plan back', 'SIM,0,true,PLAN,1,true', function () {
+        var p = mk(), sim = simOf(p);
+        sim.run = { settings: p.s, evalRes: p.ev };
+        var look = function (show) {
+          return withState({ evalRes: p.ev, settings: p.s, simRes: sim, dayInputs: p.days, resultsSource: 'PLAN', display: { showErlangPlan: show } }, function () {
+            UI.switchView('results');
+            var csv = UI.buildResultsCSV(), col = function (n) { return csv.rows[0][csv.headers.indexOf(n)]; };
+            var out = [UI.resultsContext().src, count('.source-switch'), col('Source') === UI.resultsContext().src && col('SL_Sim') === sim.daySummaries[0].sl.mean.toFixed(4) && col('SL_Plan') === p.ev.days[0].sl.toFixed(4)];
+            UI.switchView('selftest');
+            return out;
+          });
+        };
+        return look(false).concat(look(true)).join(',');
+      });
+      res('SW 07', 'The master switch changes no plan, roster or Results CSV figure', 'true', function () {
+        var p = mk();
+        var run = function (enabled) {
+          var rules = UI.getDefaultRosterRules();
+          rules.enabled = enabled;
+          return withState({ evalRes: p.ev, settings: p.s, simRes: null, rosterRules: rules }, function () {
+            var b = SC.buildPlan(p.days, p.s);
+            return JSON.stringify([UI.buildResultsCSV(), b.roster.signature, b.evalRes]);
+          });
+        };
+        return run(false) === run(true);
       });
     })();
 
