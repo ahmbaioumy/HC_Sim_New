@@ -7052,7 +7052,7 @@
   }
 
   /* ---- 2. Start times ---- */
-  function startTimes(days, work, rules, settings, targets, universe, limit, progress) {
+  function startTimes(days, work, rules, settings, targets, universe, limit, effort, progress) {
     var kinds = work.map(function (x, who) { return days.map(function (d) { return who < d.net ? 1 : 0; }).join(''); });
     var U = universe, n = U.length, people = work.length, weeks = days.length / 7;
     var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
@@ -7209,7 +7209,7 @@
 
     /* Two people at a time, where one at a time is stuck: re-do both weeks, or let them trade off days first.
      * Heads per day never change. The work allowed is capped, so large rosters stay quick. */
-    var budget = Math.ceil(1e8 / (anchors.length * n * 7));
+    var budget = Math.ceil(effort / (anchors.length * n * 7));
     function lift(who, wk) { list[who][wk].forEach(function (d) { if (chosen[who][d] >= 0) { count[d][chosen[who][d]]--; chosen[who][d] = -1; } }); }
     function setWeek(who, wk, row) {
       var x = [];
@@ -7342,7 +7342,8 @@
     days.forEach(function (d) { d.legal.forEach(function (s) { seen[s] = true; }); });
     var universe = Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
     // Off days are chosen before start times, so small rosters try several equally good off patterns and keep the best
-    var tries = people <= 30 ? 12 : 1;
+    var size = people * (days.length / 7) * universe.length;
+    var tries = people <= 30 ? Math.max(1, Math.min(12, Math.floor(20000 / Math.max(1, size)))) : 1;
     var work, chosen, targets, bestScore = Infinity;
     for (var v = 0; v < tries && bestScore > 0; v++) {
       var report1 = v ? function () {} : progress;
@@ -7352,7 +7353,7 @@
         var heads = w1.reduce(function (n, w) { return n + w[i]; }, 0);
         return d.legal.length ? dayTargets(d, heads, universe, ivSec, d.openSec) : universe.map(function () { return 0; });
       });
-      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, report1);
+      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, 1e8 / tries, report1);
       if (!c1) return { error: 'These rules cannot all be kept: shift hours plus rest hours leave no legal start. Change the rest hours, shift hours, weekly gap or start times.' };
       var score = 0;
       days.forEach(function (d, i) {
