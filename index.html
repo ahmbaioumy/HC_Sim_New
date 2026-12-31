@@ -3677,6 +3677,30 @@
     return settings.hcMode !== 'INTERVAL' && isFinite(v) && v > 0 ? v : null;
   }
 
+  /* Out of HC: staff totally outside the schedule. Net HC = HC - Out of HC, never below 0. */
+  function cleanOutHC(v) { v = Math.floor(Number(v)); return isFinite(v) && v > 0 ? v : 0; }
+  function ivOutHC(iv, ov) { return cleanOutHC(ov && ov.outHc != null ? ov.outHc : iv && iv.outHc); }
+  function ivNetHC(iv, ov) {
+    if (!iv || iv.hc == null || iv.hc === '' || !isFinite(Number(iv.hc))) return null;
+    return Math.max(0, Number(iv.hc) - ivOutHC(iv, ov));
+  }
+  function dayOutHC(inp, ov) {
+    if (ov && ov.outHc != null) return cleanOutHC(ov.outHc);
+    return ((inp && inp.intervals) || []).reduce(function (m, iv) { return Math.max(m, cleanOutHC(iv.outHc)); }, 0);
+  }
+  /* True when Out of HC is larger than the HC that applies to the day (Net HC is then 0) */
+  function outExceedsHC(inp, ov, settings) {
+    var fixed = ov && ov.hc != null ? Number(ov.hc) : weeklyHCOverride(settings);
+    if (fixed != null) return dayOutHC(inp, ov) > fixed;
+    return ((inp && inp.intervals) || []).some(function (iv) {
+      var h = iv.hc != null && iv.hc !== '' ? Number(iv.hc) : (settings.weeklyRosterHCOverride > 0 ? Number(settings.weeklyRosterHCOverride) : null);
+      return h != null && isFinite(h) && ivOutHC(iv, ov) > h;
+    });
+  }
+  function outExceedsText(dates) {
+    return 'Out of HC is larger than HC on ' + dates.join(', ') + ': Net HC is 0 there, so nobody is scheduled.';
+  }
+
   /* Build break rules inside a shift of [shiftStart, shiftEnd] (in seconds).
    * Returns explicit violations instead of silently dropping breaks. */
   function buildBreakTemplates(shiftDurMin, rules) {
@@ -4600,12 +4624,18 @@
         if (dayModels[ha].hcWarning) warnings.push(dayModels[ha].hcWarning);
       }
     }
+    var rawGross = new Array(dayModels.length); // supplied HC before Out of HC
     var rawSupplied = dayModels.map(function (dm, idx) {
+      var out = dm.outHC || 0;
+      var net = function (gross) { rawGross[idx] = gross; return Math.max(0, gross - out); };
       if (dayBlocked[idx]) return 0; // Ambiguous DAILY_POOL day is strictly blocked (0 agents, never first-interval or avg)
-      if (dm.hcOverride != null && isFinite(dm.hcOverride)) return Math.max(0, Math.floor(Number(dm.hcOverride)));
+      if (dm.hcOverride != null && isFinite(dm.hcOverride)) return net(Math.max(0, Math.floor(Number(dm.hcOverride))));
       var wkOv = weeklyHCOverride(settings);
-      if (wkOv != null) return wkOv;
-      if (dm.inputHC != null && isFinite(dm.inputHC)) return Math.max(0, Math.floor(Number(dm.inputHC)));
+      if (wkOv != null) return net(wkOv);
+      if (dm.inputHC != null && isFinite(dm.inputHC)) {
+        rawGross[idx] = dm.inputGross != null ? Math.floor(dm.inputGross) : Math.floor(Number(dm.inputHC));
+        return Math.max(0, Math.floor(Number(dm.inputHC)));
+      }
       if (settings.weeklyRosterHCOverride != null && settings.weeklyRosterHCOverride > 0) return Math.floor(Number(settings.weeklyRosterHCOverride));
       return null;
     });
@@ -4621,7 +4651,22 @@
       var refVals = nonOv.length > 0 ? nonOv : rawSupplied.filter(function (v, idx) { return !dayBlocked[idx] && v != null; });
       baseSuppliedPool = refVals.length > 0 ? Math.max.apply(null, refVals) : 0;
     }
-    var dayPoolHC = rawSupplied.map(function (v, idx) { return dayBlocked[idx] ? 0 : (v != null ? v : baseSuppliedPool); });
+    // A day without its own HC borrows the largest HC of the other days, less its own Out of HC.
+    // With no HC anywhere the roster is auto-sized and Out of HC does not apply.
+    var baseGross = rawGross.reduce(function (m, v, idx) {
+      return !dayBlocked[idx] && v != null && dayModels[idx].hcOverride == null ? Math.max(m, v) : m;
+    }, 0) || rawGross.reduce(function (m, v, idx) { return !dayBlocked[idx] && v != null ? Math.max(m, v) : m; }, 0);
+    var dayPoolHC = rawSupplied.map(function (v, idx) {
+      if (dayBlocked[idx]) return 0;
+      if (v != null) return v;
+      return hasAnyUnblockedSupplied ? Math.max(0, baseGross - (dayModels[idx].outHC || 0)) : baseSuppliedPool;
+    });
+    var grossHC = dayPoolHC.map(function (v, idx) {
+      if (dayBlocked[idx]) return 0;
+      return rawGross[idx] != null ? rawGross[idx] : (hasAnyUnblockedSupplied ? baseGross : v);
+    });
+    var outOverDates = dayModels.filter(function (dm) { return dm.outExceeds; }).map(function (dm) { return dm.date; });
+    if (outOverDates.length > 0) warnings.unshift(outExceedsText(outOverDates));
     var poolHC = nDays > 0 ? Math.max.apply(null, dayPoolHC) : 0;
     var baselineDayPool = baseSuppliedPool;
     var rosterHC = poolHC;
@@ -5284,6 +5329,8 @@
         hcBlocked: isDayBlocked,
         poolHC: isDayBlocked ? 0 : rosterHC,
         dayPoolHC: isDayBlocked ? 0 : dayPoolHC[dIdx],
+        grossHC: isDayBlocked ? 0 : grossHC[dIdx],
+        outApplied: hasAnyUnblockedSupplied,
         hcAssumed: !isDayBlocked && hcAssumed,
         offCount: isDayBlocked ? 0 : Math.max(0, dayPoolHC[dIdx] - dayAgents.length),
         gapDaily: isDayBlocked ? null : (dayAgents.length - dailyReqS[dIdx]),
@@ -5589,9 +5636,8 @@
       // Collect distinct interval HC values to detect ambiguity under DAILY_POOL mode
       var hcSeen = {}, distinctHCValues = [];
       for (var hci = 0; hci < effIntervals.length; hci++) {
-        var hv = effIntervals[hci].hc;
-        if (hv != null && hv !== '' && isFinite(Number(hv))) {
-          var hn = Number(hv);
+        var hn = ivNetHC(effIntervals[hci], ov);
+        if (hn != null) {
           if (!hcSeen[hn]) { hcSeen[hn] = true; distinctHCValues.push(hn); }
         }
       }
@@ -5639,14 +5685,14 @@
           intervalStaffed = true;
           brkAgents = rDay ? Math.min(schedHC, rDay.breakAgents[i] || 0) : 0;
         } else if (hcMode === 'INTERVAL' && ov.hc == null && iv.hc != null && isFinite(Number(iv.hc))) {
-          schedHC = Math.max(0, Number(iv.hc));
+          schedHC = ivNetHC(iv, ov);
           intervalStaffed = true;
           brkAgents = rDay ? Math.min(schedHC, rDay.breakAgents[i] || 0) : 0;
         } else if (rDay) {
           schedHC = rDay.scheduledHC[i] || 0;
           brkAgents = rDay.breakAgents[i] || 0;
         } else if (iv.hc != null) {
-          schedHC = Number(iv.hc);
+          schedHC = ivOutHC(iv, ov) > 0 ? ivNetHC(iv, ov) : Number(iv.hc);
         }
 
         var cap = K.computeCapacity(schedHC, brkAgents, shr, adh, inSec, obSec, ivSec, abs, calls > 0 ? reqEffIn : 0);
@@ -5808,7 +5854,14 @@
       adhDay = intervalsOut.length > 0 ? adhSum / intervalsOut.length : adhDay;
 
       var poolHC = dayHcAmbiguous ? 0 : (rDay && rDay.poolHC != null ? rDay.poolHC : (roster ? roster.rosterHC : Math.ceil(schedPeak)));
-      var dayHC = dayHcAmbiguous ? 0 : (rDay && rDay.dayPoolHC != null ? rDay.dayPoolHC : (ov.hc != null ? Math.max(0, Math.floor(Number(ov.hc))) : poolHC));
+      var dayHC = dayHcAmbiguous ? 0 : (rDay && rDay.dayPoolHC != null ? rDay.dayPoolHC : (ov.hc != null ? Math.max(0, Math.floor(Number(ov.hc)) - dayOutHC(inp, ov)) : poolHC));
+      // Gross HC and Out of HC behind the day's Net HC (an auto-sized day has no supplied HC to subtract from)
+      var outDay = dayOutHC(inp, ov);
+      var outApplied = rDay && rDay.outApplied != null ? rDay.outApplied
+        : (ov.hc != null || weeklyHCOverride(settings) != null || effIntervals.some(function (x) { return x.hc != null; }));
+      var grossDay = rDay && rDay.grossHC != null ? rDay.grossHC
+        : (ov.hc != null ? Math.max(0, Math.floor(Number(ov.hc))) : dayHC + (outApplied ? outDay : 0));
+      if (dayHcAmbiguous) grossDay = 0;
       var dailySchedHC = dayHcAmbiguous ? 0 : (rDay ? rDay.agents.length : Math.max(0, dayHC - Math.max(0, Math.floor(Number(ov.offCount) || 0))));
       var offDayCount = dayHcAmbiguous ? 0 : (rDay ? Math.max(0, dayHC - dailySchedHC) : (ov.offCount != null ? Math.max(0, Math.floor(Number(ov.offCount))) : 0));
       var reqDailyHCVal = rDay && rDay.reqDailyHC != null ? rDay.reqDailyHC : Math.ceil(reqPeak);
@@ -5833,6 +5886,10 @@
         rosterPoolHC: poolHC,
         dayPoolHC: dayHC,
         dayHC: dayHC,
+        grossHC: grossDay,
+        outHC: outDay,
+        outApplied: outApplied,
+        outExceedsHC: !dayClosed && outDay > 0 && outExceedsHC(inp, ov, settings),
         offCount: offDayCount,
         gapDaily: gapDaily,
         absHC: absHC,
@@ -6106,9 +6163,8 @@
       var hcSeen = {}, distinctHC = [];
       if (inp.intervals) {
         for (var j = 0; j < inp.intervals.length; j++) {
-          var h = inp.intervals[j].hc;
-          if (h != null && h !== '' && isFinite(Number(h))) {
-            var hn = Number(h);
+          var hn = ivNetHC(inp.intervals[j], dov);
+          if (hn != null) {
             if (!hcSeen[hn]) { hcSeen[hn] = true; distinctHC.push(hn); }
           }
         }
@@ -6124,12 +6180,22 @@
       } else if (distinctHC.length === 1) {
         inputHC = distinctHC[0];
       }
+      var outHC = dayOutHC(inp, dov);
+      var inputGross = null;
+      if (inputHC != null) {
+        inputGross = (inp.intervals || []).reduce(function (m, x) {
+          return ivNetHC(x, dov) != null && (hcMode === 'INTERVAL' || ivNetHC(x, dov) === inputHC) ? Math.max(m, Number(x.hc)) : m;
+        }, 0);
+      }
       return {
         date: d.date,
         openSec: d.openSec,
         closeSec: d.closeSec,
         intervals: d.intervals,
         inputHC: inputHC,
+        inputGross: inputGross,
+        outHC: outHC,
+        outExceeds: !closed && outHC > 0 && outExceedsHC(inp, dov, settings),
         distinctHCValues: distinctHC,
         hcAmbiguous: hcAmbiguous,
         hcWarning: hcWarning,
@@ -6179,6 +6245,8 @@
     generateWeeklyRoster: generateWeeklyRoster,
     evaluatePlan: evaluatePlan,
     buildPlan: buildPlan,
+    dayOutHC: dayOutHC,
+    outExceedsText: outExceedsText,
     scoreCandidate: scoreCandidate,
     compareScores: compareScores,
     runBestOfN: runBestOfN
@@ -6206,6 +6274,7 @@
     { key: 'outboundVolume', label: 'Outbound volume', required: false, aliases: ['outbound_volume', 'ob_volume', 'outbound_calls', 'ob_calls', 'outbound'] },
     { key: 'outboundAHT', label: 'Outbound AHT (s)', required: false, aliases: ['outbound_aht', 'ob_aht', 'outbound_handle_time'] },
     { key: 'hc', label: 'HC', required: false, aliases: ['hc', 'headcount', 'scheduled_hc', 'agents', 'staff', 'fte'] },
+    { key: 'outHc', label: 'Out of HC', required: false, aliases: ['out_of_hc', 'out_hc', 'outofhc', 'hc_out', 'excluded_hc', 'non_scheduled_hc'] },
     { key: 'shrinkage', label: 'Shrinkage excl. brk', required: false, aliases: ['shrinkage_excl_brk', 'shrink_excl_brk', 'shrinkage', 'shrink', 'shrink_pct', 'unavail'] }
   ];
 
@@ -6296,8 +6365,16 @@
   function autoMapColumns(headers) {
     var map = {};
     var used = {};
+    // Out of HC contains "hc": reserve its columns first so the HC field can never take them, and match it on whole words only
+    var outAliases = SCHEMA.filter(function (c) { return c.key === 'outHc'; })[0].aliases;
+    var outLike = new RegExp('(^|_)(' + outAliases.join('|') + ')(_|$)');
+    var outIdx = -1;
+    headers.forEach(function (h, i) { if (outIdx < 0 && outAliases.indexOf(normalizeHeader(h)) >= 0) outIdx = i; });
+    if (outIdx < 0) headers.forEach(function (h, i) { if (outIdx < 0 && outLike.test(normalizeHeader(h))) outIdx = i; });
+    if (outIdx >= 0) used[outIdx] = true;
     for (var s = 0; s < SCHEMA.length; s++) {
       var f = SCHEMA[s];
+      if (f.key === 'outHc') { map[f.key] = outIdx; continue; }
       var match = -1;
       for (var i = 0; i < headers.length; i++) {
         if (used[i]) continue;
@@ -6309,6 +6386,7 @@
         for (var j = 0; j < headers.length; j++) {
           if (used[j]) continue;
           var nh2 = normalizeHeader(headers[j]);
+          if (f.key === 'hc' && outLike.test(nh2)) continue;
           if (f.key === 'maxPatience' && /avg|average|mean/.test(nh2)) continue;
           for (var a = 0; a < f.aliases.length; a++) {
             if (nh2.indexOf(f.aliases[a]) >= 0) { match = j; break; }
@@ -6565,6 +6643,8 @@
       if (obAht == null || obAht < 0) { warnings.push('Row ' + rowNum + ': invalid outbound AHT treated as 0.'); obAht = 0; }
       var hc = g('hc') !== '' ? parseNumber(g('hc')) : null;
       if (hc != null && hc < 0) { warnings.push('Row ' + rowNum + ': negative HC ignored.'); hc = null; }
+      var outHc = g('outHc') !== '' ? parseNumber(g('outHc')) : 0;
+      if (outHc == null || outHc < 0 || outHc !== Math.floor(outHc)) { warnings.push('Row ' + rowNum + ': Out of HC must be a whole number, 0 or more; treated as 0.'); outHc = 0; }
       var shr = g('shrinkage') !== '' ? parsePct(g('shrinkage')) : null;
       if (shr != null && (shr < 0 || shr >= 1)) { warnings.push('Row ' + rowNum + ': shrinkage must be 0–99%; ignored.'); shr = null; }
 
@@ -6577,7 +6657,7 @@
       validRows.push({
         date: dateStr, startSec: tSec, label: fmtSecToHHMM(tSec),
         calls: vol, aht: aht, maxPatience: maxPat, absenteeism: abs, avgPatience: avgPat,
-        outboundVolume: obVol, outboundAHT: obAht, hc: hc, shrinkage: shr
+        outboundVolume: obVol, outboundAHT: obAht, hc: hc, outHc: outHc, shrinkage: shr
       });
     }
 
@@ -6599,13 +6679,16 @@
       var openSec = list[0].startSec;
       var closeSec = list[list.length - 1].startSec + ivSec;
       var mapSec = {};
-      var hcSeen = {}, distinctHC = [], missingHC = 0;
+      var hcSeen = {}, distinctHC = [], missingHC = 0, outOver = false;
       for (var li = 0; li < list.length; li++) {
         mapSec[list[li].startSec] = list[li];
         if (list[li].hc != null && isFinite(list[li].hc)) {
-          if (!hcSeen[list[li].hc]) { hcSeen[list[li].hc] = true; distinctHC.push(list[li].hc); }
+          var netHc = Math.max(0, list[li].hc - list[li].outHc);
+          if (list[li].outHc > list[li].hc) outOver = true;
+          if (!hcSeen[netHc]) { hcSeen[netHc] = true; distinctHC.push(netHc); }
         } else missingHC++;
       }
+      if (outOver) warnings.push(dt + ': Out of HC is larger than HC; Net HC is 0 there.');
       distinctHC.sort(function (a, b) { return a - b; });
       var ambDaily = distinctHC.length > 1;
       hcAudit[dt] = { distinctHCValues: distinctHC, ambiguousDailyPool: ambDaily, missingHC: missingHC };
@@ -6658,7 +6741,7 @@
   /* Realistic 7-day sample CSV (Mon–Sun, 08:00–20:00, 30-min intervals, with outbound) */
   function generateSampleCSV() {
     var K = root.WFM_KERNEL;
-    var lines = ['Date,Interval Start,Inbound Volume,Inbound AHT,Max Patience,Abs %,Avg Patience,Outbound Volume,Outbound AHT,HC,Shrinkage excl. brk'];
+    var lines = ['Date,Interval Start,Inbound Volume,Inbound AHT,Max Patience,Abs %,Avg Patience,Outbound Volume,Outbound AHT,HC,Out of HC,Shrinkage excl. brk'];
     var dates = ['2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08', '2026-10-09', '2026-10-10', '2026-10-11'];
     var dayMult = [1.18, 1.06, 1.02, 1.00, 0.94, 0.62, 0.48];
     var curve = [
@@ -6680,7 +6763,7 @@
         var abs = d < 5 ? 0.05 : 0.04;
         lines.push([
           dates[d], fmtSecToHHMM(sec), baseVol, aht, 180, (abs * 100).toFixed(1) + '%', 95,
-          obVol, obAht, samplePoolHC, (shr * 100).toFixed(1) + '%'
+          obVol, obAht, samplePoolHC, 0, (shr * 100).toFixed(1) + '%'
         ].join(','));
       }
     }
@@ -7861,7 +7944,10 @@
       addHC(sDays);
       var rSet = Object.assign({}, STATE.settings);
       if (rSet.weeklyRosterHCOverride > 0) rSet.weeklyRosterHCOverride = bump(rSet.weeklyRosterHCOverride);
-      else if (STATE.roster.hcAssumed) rSet.weeklyRosterHCOverride = bump(STATE.roster.rosterHC);
+      else if (STATE.roster.hcAssumed) {
+        rSet.weeklyRosterHCOverride = bump(STATE.roster.rosterHC);
+        rDays.concat(sDays).forEach(function (d) { d.override = Object.assign({}, d.override, { outHc: 0 }); });
+      }
       sSet.weeklyRosterHCOverride = rSet.weeklyRosterHCOverride;
       scRoster = SC.buildPlan(rDays, rSet).roster;
     } else {
@@ -8745,7 +8831,7 @@
         numField('Weekly off days', 'weeklyOffDays', null, 1, 'Max work days W = min(7 − off, open days).', 0, 6),
         numField('Min rest between shifts (h)', 'minRestHours', null, 0.5, 'From the end of one shift to the start of the next. 0 = no rule.', 0, 16),
         numField('Max consecutive working days', 'maxConsecutiveDays', null, 1, 'Counted across week boundaries.', 1, 31),
-        numField('Weekly HC override (0 = auto)', 'weeklyRosterHCOverride', null, 1, 'Replaces the CSV HC every day (daily pool mode). Daily Planner HC still wins.', 0, 1000),
+        numField('Weekly HC override (0 = auto)', 'weeklyRosterHCOverride', null, 1, 'Replaces the CSV HC every day (daily pool mode). Out of HC is still subtracted. Daily Planner HC still wins.', 0, 1000),
         breakCountField
       ].concat(breakDurFields)),
       bDaysRow,
@@ -9001,6 +9087,8 @@
     var pendingVals = {};
     var rows = ambDays.map(function (d) {
       var defVal = d.distinctHCValues && d.distinctHCValues.length ? d.distinctHCValues[0] : '';
+      var out = d.outHC != null ? d.outHC : 0;
+      if (defVal !== '' && out > 0) defVal += out;
       pendingVals[d.date] = defVal;
       var inp = el('input', {
         type: 'number', min: 0, max: 1000, step: 1, style: 'width:96px',
@@ -9008,7 +9096,7 @@
         oninput: function (e) { pendingVals[d.date] = e.target.value; }
       });
       return el('div', { class: 'row', style: 'justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.08);flex-wrap:wrap;' }, [
-        el('div', { text: d.date + ' · Uploaded distinct HC values: [' + (d.distinctHCValues || []).join(', ') + ']' }),
+        el('div', { text: d.date + ' · Uploaded distinct ' + (out > 0 ? 'Net HC values (Out of HC ' + out + '; enter HC before Out of HC)' : 'HC values') + ': [' + (d.distinctHCValues || []).join(', ') + ']' }),
         el('div', { class: 'row', style: 'gap:8px;' }, [
           el('span', { class: 'muted', text: 'Confirm Daily Pool HC:' }),
           inp,
@@ -9051,6 +9139,21 @@
       ]),
       el('div', null, rows)
     ]);
+  }
+
+  /* Days whose HC is reduced by Out of HC, one line each; empty when none */
+  function outOfHcLines(days) {
+    return days.filter(function (d) { return d.outHC > 0 && d.outApplied && !d.hcBlocked; }).map(function (d) {
+      return d.date + ': HC ' + d.grossHC + ', Out of HC ' + d.outHC + ', Net HC ' + d.dayHC;
+    });
+  }
+  function outOfHcTip(days) {
+    var lines = outOfHcLines(days);
+    return lines.length ? 'Uses Net HC = HC − Out of HC. ' + lines.slice(0, 7).join(' · ') + (lines.length > 7 ? ' · and ' + (lines.length - 7) + ' more days' : '') : '';
+  }
+  function outOfHcNotice(days) {
+    var over = days.filter(function (d) { return d.outExceedsHC; }).map(function (d) { return d.date; });
+    return over.length ? el('div', { class: 'notice notice-warn out-hc-warning', text: SC.outExceedsText(over) }) : null;
   }
 
   function renderResults() {
@@ -9104,6 +9207,8 @@
     }
     var pw = patienceNotice(STATE.dayInputs, fixLoadedPatience);
     if (pw) root.appendChild(pw);
+    var outNote = outOfHcNotice(ev.days);
+    if (outNote) root.appendChild(outNote);
 
     var closedDays = days.filter(function (d) { return d.closed && d.closedCalls > 0; });
     if (closedDays.length > 0) {
@@ -9159,8 +9264,8 @@
       makeKpi('Abandon %', blockedOr(fmtPct(w.abnPct)), srcName + ' · Abandoned / Offered', null, 'Total abandoned divided by total offered inbound calls.'),
       makeKpi('Total Occupancy', blockedOr(fmtPct(w.occ)), hasIntegrityError ? 'INTEGRITY_ERROR (>100% raw)' : (srcName + ' · In: ' + fmtPct(w.inOcc) + (s.occCapEnabled ? ' · Cap ' + fmtPct(s.occCap, 0) : '') + (!isSim && w.load > 1 ? ' · Workload is ' + fmtPct(w.load, w.load < 1.005 ? 1 : 0) + ' of capacity' : '')), (isHcBlocked || hasIntegrityError) ? 'MISS' : (!s.occCapEnabled ? null : (w.occ != null && w.occ <= s.occCap ? 'MET' : 'WARN')), isSim ? 'Realized occupancy without silent 100% clamping.' : 'Planned handled work (answered calls × AHT + allocated outbound) / effective agent time.'),
       makeKpi('Required HC', rc.ctx.reqHC != null ? String(rc.ctx.reqHC) : String(Math.ceil(pt.reqPeak)), 'Plan · weekly headcount · peak eff ' + pt.reqPeak),
-      makeKpi('Scheduled HC', blockedOr(rc.ctx.rosterHC != null ? String(rc.ctx.rosterHC) : String(Math.ceil(pt.schedPeak))), 'Plan · ' + hcModeLabel + ' · peak sched ' + pt.schedPeak),
-      makeKpi('Staffing Gap', blockedOr(fmtSigned(gapHC, 0) + ' ag-d'), 'Plan · Scheduled − Required, agent-days per period', isHcBlocked || gapHC < 0 ? 'MISS' : 'MET'),
+      makeKpi('Scheduled HC', blockedOr(rc.ctx.rosterHC != null ? String(rc.ctx.rosterHC) : String(Math.ceil(pt.schedPeak))), 'Plan · ' + hcModeLabel + ' · peak sched ' + pt.schedPeak, null, outOfHcTip(days)),
+      makeKpi('Staffing Gap', blockedOr(fmtSigned(gapHC, 0) + ' ag-d'), 'Plan · Scheduled − Required, agent-days per period', isHcBlocked || gapHC < 0 ? 'MISS' : 'MET', outOfHcTip(days)),
       makeKpi('Call-Weighted Ach', blockedOr(fmtPct(ach.callWeighted.pct)), srcName + ' · ' + fmtNum(ach.callWeighted.missedCalls, 0) + ' calls in missed iv', isHcBlocked ? 'MISS' : (ach.callWeighted.pct != null && ach.callWeighted.pct >= 0.8 ? 'MET' : 'WARN'), 'Percent of offered calls in 30-min intervals meeting target. Excludes 0-volume intervals.')
     ]));
 
@@ -9507,7 +9612,12 @@
               if (num === null) { e.target.value = String(shown); return; }
               var origNum = num;
               // Off count is capped by the HC committed just now, which the table may not show yet
-              var hi = (key === 'offCount' && ov.hc != null) ? ov.hc : effMax;
+              var hi = effMax;
+              var gross = ov.hc != null ? ov.hc : cd.grossHC;
+              if (key === 'offCount' && (ov.hc != null || ov.outHc != null)) {
+                hi = Math.max(0, gross - (cd.outApplied || ov.hc != null ? (ov.outHc != null ? ov.outHc : cd.outHC) : 0));
+              }
+              if (key === 'outHc') { if (!cd.hcBlocked) hi = gross; num = Math.floor(num); }
               if (effMin != null && num < effMin) num = effMin;
               if (hi != null && num > hi) num = hi;
               if (num !== origNum) {
@@ -9517,7 +9627,7 @@
               if (num === shown) return;
               ov[key] = scale ? num / scale : num;
             }
-            queueRecompute(key === 'hc' || key === 'offCount', 'Daily Planner updated (' + inp.date + ' ' + key + ')');
+            queueRecompute(key === 'hc' || key === 'offCount' || key === 'outHc', 'Daily Planner updated (' + inp.date + ' ' + key + ')');
           }
         });
       }
@@ -9526,7 +9636,10 @@
       var shrPctVal = Number(((cd.shrinkage != null ? cd.shrinkage : STATE.settings.shrinkage) * 100).toFixed(1));
       var adhPctVal = Number(((cd.adherence != null ? cd.adherence : STATE.settings.adherence) * 100).toFixed(1));
       var balanced = Math.abs(cd.hcBalanceDiff || 0) < 0.05;
-      var reconTip = cd.dayHC + ' (HC) = ' + cd.offCount + ' (Off) + ' + cd.dailySchedHC + ' (Sched) · ' +
+      var reconTip = (cd.outHC > 0 ? (cd.outApplied
+          ? cd.grossHC + ' (HC) − ' + cd.outHC + ' (Out of HC) = ' + cd.dayHC + ' (Net HC) · '
+          : 'HC is auto-sized, so Out of HC does not apply · ') : '') +
+        cd.dayHC + ' (Net HC) = ' + cd.offCount + ' (Off) + ' + cd.dailySchedHC + ' (Sched) · ' +
         cd.dailySchedHC + ' = ' + cd.absHC.toFixed(1) + ' (Abs) + ' + cd.shrinkHC.toFixed(1) + ' (Shrink) + ' + cd.availHC.toFixed(1) + ' (Avail)' +
         ' · Peak sched/iv: ' + cd.schedPeak;
 
@@ -9540,7 +9653,7 @@
 
       pExportRows.push([
         inp.date, cd.offered,
-        cd.dayHC, cd.offCount, cd.dailySchedHC,
+        cd.grossHC, cd.outHC, cd.dayHC, cd.offCount, cd.dailySchedHC,
         absPctVal, Number(cd.absHC.toFixed(2)),
         shrPctVal, Number(cd.shrinkHC.toFixed(2)),
         Number(cd.availHC.toFixed(2)),
@@ -9558,13 +9671,17 @@
 
       var schedTd = el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : String(cd.dailySchedHC) });
       attachTip(schedTd, reconTip);
+      var netTd = el('td', { class: 'num right', text: cd.hcBlocked ? 'BLOCKED' : String(cd.dayHC) });
+      attachTip(netTd, reconTip);
       var availTd = el('td', { class: 'num right ' + (balanced ? '' : 'st-miss'), text: cd.hcBlocked ? 'BLOCKED' : cd.availHC.toFixed(1) });
       attachTip(availTd, (balanced ? 'Balanced: ' : 'Check: ') + reconTip);
 
       pRowNodes.push(el('tr', { class: cd.targetMet ? '' : 'row-miss' }, [
         el('td', { class: 'num', text: inp.date }),
         el('td', { class: 'num right', text: fmtNum(cd.offered, 0) }),
-        el('td', null, [mkInp('hc', null, cd.dayHC, 0, 1000, 1)]),
+        el('td', null, [mkInp('hc', null, cd.grossHC, 0, 1000, 1)]),
+        el('td', null, [mkInp('outHc', null, cd.outHC, 0, cd.hcBlocked ? 1000 : cd.grossHC, 1)]),
+        netTd,
         el('td', null, [mkInp('offCount', null, cd.offCount, 0, cd.dayHC, 1)]),
         schedTd,
         el('td', null, [mkInp('absenteeism', 100, absPctVal, 0, 95, 0.5)]),
@@ -9599,7 +9716,7 @@
       el('div', { class: 'panel-head' }, [
         el('div', null, [
           el('h2', { class: 'panel-title', text: 'Daily Planner' + (STATE.roster && STATE.roster.hcAssumed ? ' (HC assumed)' : '') }),
-          el('p', { class: 'panel-sub', text: 'HC = Off + Sched = Off + Abs + Shrink + Avail (breaks excl. from shrinkage). Negative Gap = shortage (not auto-filled). Editing HC or Off rebuilds the weekly roster.' })
+          el('p', { class: 'panel-sub', text: 'Net HC = HC − Out of HC = Off + Sched = Off + Abs + Shrink + Avail (breaks excl. from shrinkage). Negative Gap = shortage (not auto-filled). Editing HC, Out of HC or Off rebuilds the weekly roster.' })
         ]),
         el('div', { class: 'row' }, [
           el('button', { class: 'btn btn-sm', onclick: function () {
@@ -9610,10 +9727,12 @@
           el('button', { class: 'btn btn-sm btn-primary', disabled: isBlockedP, onclick: function () { runSimAsync(false); } }, ['Rerun Simulation'])
         ])
       ]),
+      outOfHcNotice(curEval.days),
       buildPagedTable({
         id: 'daily-planner',
         headers: [
           { label: 'Date', cls: '' }, { label: 'Vol', cls: 'right' }, { label: 'HC', cls: '' },
+          { label: 'Out of HC', cls: '' }, { label: 'Net HC', cls: 'right' },
           { label: 'Off', cls: '' }, { label: 'Sched', cls: 'right' },
           { label: 'Abs %', cls: '' }, { label: 'Abs', cls: 'right' },
           { label: 'Shrinkage % excl. brk', cls: '' }, { label: 'Shrink', cls: 'right' },
@@ -9625,7 +9744,7 @@
           { label: 'Answer', cls: 'right' }, { label: 'Total Occ', cls: 'right' },
           { label: '', cls: '' }
         ],
-        exportHeaders: ['Date', 'Vol', 'HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', tCol.exp, 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
+        exportHeaders: ['Date', 'Vol', 'HC', 'Out_of_HC', 'Net_HC', 'Off', 'Sched', 'Abs_Pct', 'Abs_HC', 'Shrinkage_Pct_Excl_Brk', 'Shrink_HC', 'Avail_HC', 'Adh_Pct', tCol.exp, 'Orig_SL_Pct', 'Mod_SL_Pct', 'Mod_ASA_s', 'Status', 'SL_Pct', 'ASA_s', 'Answer_Pct', 'Total_Occ_Pct'],
         rowNodes: pRowNodes,
         exportRows: pExportRows,
         exportName: 'queuelab-daily-planner',
@@ -10292,7 +10411,7 @@
       var ok = !dBlocked && Math.abs(dHC - (dOff + dAbs + dShr + dAvail)) < 0.05 && (dOff + dSched === dHC);
       return el('tr', null, [
         el('td', { class: 'num', text: d.date }),
-        el('td', { class: 'num right', text: dBlocked ? 'BLOCKED' : (dHC + (r.hcAssumed ? ' (assumed)' : '')) }),
+        el('td', { class: 'num right', text: dBlocked ? 'BLOCKED' : (dHC + (r.hcAssumed ? ' (assumed)' : '')), title: dBlocked ? '' : outOfHcTip([ed]) }),
         el('td', { class: 'num right', text: dBlocked ? 'BLOCKED' : String(dOff) }),
         el('td', { class: 'num right', text: dBlocked ? 'BLOCKED' : String(dSched) }),
         el('td', { class: 'num right muted', text: String(dReq) }),
@@ -10327,7 +10446,7 @@
       buildPagedTable({
         id: 'roster-hc-recon',
         headers: [
-          { label: 'Date', cls: '' }, { label: 'HC', cls: 'right' }, { label: 'OFF', cls: 'right' },
+          { label: 'Date', cls: '' }, { label: outOfHcLines(evalDays).length ? 'Net HC' : 'HC', cls: 'right' }, { label: 'OFF', cls: 'right' },
           { label: 'Sched', cls: 'right' }, { label: 'Req S*', cls: 'right' }, { label: 'Gap', cls: 'right' },
           { label: 'Abs HC', cls: 'right' }, { label: 'Shrink HC', cls: 'right' },
           { label: 'Avail HC', cls: 'right' }, { label: 'Check', cls: 'right' }
@@ -12334,6 +12453,74 @@
       push('OCC 09', 'Inbound-only interval: plan occupancy equals the kernel carried occupancy', f(one.metrics.occupancy, 6), f(one.capacity.totalOccupancy, 6), '1e-9', one.metrics.occupancy < 1 && near(one.capacity.totalOccupancy, one.metrics.occupancy, 1e-9));
       var full = occEval('ERLANG_C', 20, 400, 60);
       push('OCC 10', 'Overloaded Erlang C interval: agents permanently busy (100%)', '1.0000', f(full.totalOccupancy, 4), '1e-9', near(full.totalOccupancy, 1, 1e-9));
+    })();
+
+    // ---- OUT 01-08: Out of HC (Net HC = HC - Out of HC) ----
+    (function () {
+      var UI = window.WFM_UI;
+      var days = function (hc, outs) {
+        return fxLoad().map(function (d, i) {
+          d.intervals.forEach(function (iv) { iv.hc = hc; iv.outHc = Array.isArray(outs) ? outs[i] : outs; });
+          return d;
+        });
+      };
+      var set = function (o) { return Object.assign(UI.getDefaultSettings(), { replications: 3, maxLogEvents: 10 }, o || {}); };
+      var pools = function (p) { return p.roster.days.map(function (d) { return d.dayPoolHC; }).join(); };
+      var map = function (h) { var m = DT.autoMapColumns(h.split(',')); return m.hc + '/' + m.outHc; };
+      var m1 = [map('Date,HC,Out of HC'), map('Date,Out of HC,HC'), map('Date,Out of HC'), map('Date,HC'),
+        map('Date,out_hc,outofhc'), map('Date,non_scheduled_hc,Scheduled HC'), map('Date,HC,Excluded HC (agents)')].join(' ');
+      push('OUT 01', 'HC and Out of HC columns never take each other, in either header order', '1/2 2/1 -1/1 1/-1 -1/1 2/1 1/2', m1, 'exact', m1 === '1/2 2/1 -1/1 1/-1 -1/1 2/1 1/2');
+
+      var csv = 'Date,Interval Start,Inbound Volume,Inbound AHT,Max Patience,HC,Out of HC\n2027-02-01,09:00,10,200,180,20,\n2027-02-01,09:30,10,200,180,20,0\n2027-02-02,09:00,10,200,180,20,2.5\n2027-02-02,09:30,10,200,180,20,-1';
+      var pc = DT.parseCSV(csv), ig = DT.ingestMappedData(pc, DT.autoMapColumns(pc.headers), 'ISO', 1800, true, { model: 'ERLANG_AMAX', hcMode: 'DAILY_POOL' });
+      var v2 = [].concat.apply([], ig.dayInputs.map(function (d) { return d.intervals.map(function (iv) { return iv.outHc; }); })).join();
+      var w2 = ig.warnings.filter(function (w) { return w.indexOf('Out of HC must be') >= 0; }).length;
+      push('OUT 02', 'Blank Out of HC is 0; decimals and negatives are rejected with a warning', '0,0,0,0 / 2', v2 + ' / ' + w2, 'exact', v2 === '0,0,0,0' && w2 === 2);
+
+      var a = SC.buildPlan(days(30, 5), set()), sim = D.runSimulation(a.evalRes.days, set());
+      var maxAg = Math.max.apply(null, a.roster.days.map(function (d) { return d.agents.length; }));
+      var d0 = a.evalRes.days[0];
+      var v3 = [a.roster.rosterHC, d0.grossHC, d0.outHC, d0.dayHC, d0.offCount + d0.dailySchedHC, maxAg <= 25, !sim.integrityError].join();
+      push('OUT 03', 'Roster, plan and simulation use Net HC (30 - 5)', '25,30,5,25,25,true,true', v3, 'exact', v3 === '25,30,5,25,25,true,true');
+
+      var b = SC.buildPlan(days(78, 5), set()), c = SC.buildPlan(days(73, 0), set());
+      var kpi = function (p) {
+        var r = D.runSimulation(p.evalRes.days, set());
+        return JSON.stringify([p.evalRes.days.map(function (d) { return [d.dayHC, d.dailySchedHC, d.sl, d.asa, d.answerPct]; }), r.daySummaries.map(function (d) { return [d.sl.mean, d.asa.mean, d.answerPct.mean]; })]);
+      };
+      var same = b.roster.signature === c.roster.signature && kpi(b) === kpi(c);
+      push('OUT 04', 'HC 78 with Out of HC 5 gives exactly the HC 73 plan and simulation', 'true', String(same), 'exact', same);
+
+      var outs = [0, 8, 3, 0, 10, 2, 5];
+      var v = SC.buildPlan(days(30, outs), set());
+      var worked = {}, over = 0;
+      v.roster.days.forEach(function (d, i) {
+        if (d.agents.length > 30 - outs[i]) over++;
+        d.agents.forEach(function (ag) { worked[ag.id] = (worked[ag.id] || 0) + 1; });
+      });
+      var rs = v.roster.ruleSummary;
+      var v5 = [pools(v), over, Math.max.apply(null, Object.keys(worked).map(function (k) { return worked[k]; })) <= 5, rs.restViolations, rs.streakViolations].join(' ');
+      push('OUT 05', 'Out of HC that differs by day: smaller pools, weekly off, rest and run rules kept', '30,22,27,30,20,28,25 0 true 0 0', v5, 'exact', v5 === '30,22,27,30,20,28,25 0 true 0 0');
+
+      var x = SC.buildPlan(days(10, [0, 12, 0, 0, 0, 0, 0]), set());
+      var warned = x.roster.warnings.some(function (w) { return w.indexOf('Out of HC is larger than HC') === 0 && w.indexOf(x.evalRes.days[1].date) >= 0; });
+      var v6 = [x.evalRes.days[1].dayHC, x.roster.days[1].agents.length, x.evalRes.days[1].outExceedsHC, warned].join();
+      push('OUT 06', 'Out of HC above HC: Net HC 0 and a warning that names the date', '0,0,true,true', v6, 'exact', v6 === '0,0,true,true');
+
+      var iSet = set({ hcMode: 'INTERVAL' });
+      var iDays = days(30, 5);
+      iDays[0].intervals[0].outHc = 9;
+      var y = SC.buildPlan(iDays, iSet);
+      var v7 = [y.evalRes.days[0].intervals[0].scheduledHC, y.evalRes.days[0].intervals[1].scheduledHC, y.evalRes.days[1].intervals[0].scheduledHC].join();
+      push('OUT 07', 'INTERVAL mode subtracts Out of HC interval by interval', '21,25,25', v7, 'exact', v7 === '21,25,25');
+
+      var blank0 = SC.buildPlan(days(null, 0), set()), blank5 = SC.buildPlan(days(null, 5), set());
+      var wk = SC.buildPlan(days(30, 5), set({ weeklyRosterHCOverride: 40 }));
+      var ovDays = days(30, 5);
+      ovDays[0].override = { hc: 50, outHc: 8 };
+      var ovp = SC.buildPlan(ovDays, set());
+      var v8 = [blank0.roster.signature === blank5.roster.signature, wk.roster.rosterHC, ovp.evalRes.days[0].grossHC, ovp.evalRes.days[0].dayHC].join();
+      push('OUT 08', 'Blank HC ignores Out of HC; weekly and Daily Planner HC are gross figures', 'true,35,50,42', v8, 'exact', v8 === 'true,35,50,42');
     })();
 
     return out;
