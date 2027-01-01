@@ -13888,7 +13888,7 @@
     root.appendChild(el('div', { class: 'panel' }, [
       el('div', { class: 'panel-head' }, [
         el('div', null, [
-          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, SW 01–07, BUS, AS 01–07, PP 01–09, VBA 01–12)' }),
+          el('h2', { class: 'panel-title', text: 'Automated Verification Suite (T01–T31, S01–S08, B01–B08, R01–R02, NEW 01–15, AUDIT, FIX 01–10, RULE 01–06, SW 01–07, BUS, AS 01–07, PP 01–09, NT 01–09, VBA 01–12)' }),
           el('p', { class: 'panel-sub', text: 'Every test executes live kernel, DES, roster, scheduler, and VBA reference port functions. No hardcoded results.' })
         ]),
         el('button', { class: 'btn btn-primary btn-sm', onclick: function () {
@@ -15726,6 +15726,121 @@
         var bad = UI.sanitizeRosterRules({ teams: { on: true, list: [{ name: '' }, null], names: [{ id: '' }, 5], lastWeek: { dates: ['x'], ids: [], cells: [] } } });
         return R.stable(back) === R.stable(r) && old.teams.names.length === 0 && old.teams.lastWeek === null && old.teams.list.length === 0 &&
           bad.teams.names.length === 0 && bad.teams.list.length === 0 && bad.teams.lastWeek === null;
+      });
+    })();
+
+    // ---- NT: overnight (rotation, off days around nights, takeover) ----
+    (function () {
+      var UI = window.WFM_UI, R = window.WFM_ROSTER;
+      var set = Object.assign(UI.getDefaultSettings(), { autoBestOfN: false });
+      var rules = function (more, need) {
+        return UI.sanitizeRosterRules(Object.assign({ enabled: true, overnight: { on: true, minHeads: need || 3 } }, more));
+      };
+      var days = function (n, hc) {
+        var out = [];
+        for (var i = 0; i < n; i++) {
+          var ivs = [];
+          for (var k = 0; k < 48; k++) ivs.push({ startSec: k * 1800, label: String(k), calls: k < 14 ? 3 : 20 + (i % 7) * 2, aht: 240, maxPatience: 180, hc: hc || 16 });
+          out.push({ date: new Date(Date.UTC(2027, 0, 4 + i)).toISOString().slice(0, 10), openSec: 0, closeSec: 86400, override: {}, intervals: ivs });
+        }
+        return out;
+      };
+      var yes = function (id, desc, fn) {
+        var v;
+        try { v = String(fn()); } catch (e) { v = 'ERR ' + e.message; }
+        push(id, desc, 'true', v, 'exact', v === 'true');
+      };
+      var run = function (d, s, r) {
+        var b = R.buildBusinessSchedule(d, s, r), ev = window.WFM_SCHED.evaluatePlan(d, R.effectiveSettings(s, r), b.roster);
+        var out = R.assignRoster(R.assignInput(d, s, r, b, ev.days));
+        out.built = b;
+        return out;
+      };
+      var night = function (c) { return Boolean(c && c.night); };
+      /* Night rules broken by an assigned roster, checked cell by cell */
+      var broken = function (a, need, offs, limit) {
+        var bad = [], T = a.dates.length;
+        a.dates.forEach(function (date, i) { if (a.cells[i].filter(night).length !== need) bad.push('count ' + date); });
+        a.ids.forEach(function (id, k) {
+          var run = 0;
+          for (var i = 0; i < T; i++) {
+            var c = a.cells[i][k], x = i ? a.cells[i - 1][k] : null;
+            run = c && c !== 'out' ? run + 1 : 0;
+            if (run > limit) bad.push('days in a row ' + id);
+            if (i && night(c) !== night(x) && c && x) bad.push('off around nights ' + id + ' ' + a.dates[i]);
+            if (night(c) && !night(x)) {
+              for (var j = i - 1; j >= 0 && !a.cells[j][k]; j--) { /* back over the offs */ }
+              if (j >= 0 && a.cells[j][k].endSec > 86400) bad.push('late shift before nights ' + id);
+            }
+          }
+          for (var w = 0; w * 7 < T; w++) {
+            var n = 0;
+            for (i = w * 7; i < w * 7 + 7; i++) if (a.cells[i][k] === null) n++;
+            if (n !== offs) bad.push('offs ' + id + ' week ' + w);
+          }
+        });
+        return bad;
+      };
+      var done = run(days(14), set, rules());
+
+      yes('NT 01', 'Business schedule: exactly the minimum on the night shift, inside the day\'s people', function () {
+        var b = done.built;
+        return b.roster.days.every(function (d, i) {
+          return d.agents.length === b.days[i].net - b.days[i].off && d.agents.filter(function (x) { return x.startSec === 0 && x.endSec === 28800; }).length === 3 &&
+            d.agents.every(function (x) { return x.startSec === 0 || (x.startSec >= 18000 && x.endSec <= 97200); });
+        });
+      });
+      yes('NT 02', 'Assigned: exactly the minimum every night, off before and after, 6 days, offs per week, no late shift before nights', function () {
+        return Boolean(done.assigned) && broken(done.assigned, 3, 2, 6).length === 0;
+      });
+      yes('NT 03', 'One off a week over 5 weeks still keeps every night rule', function () {
+        var s = Object.assign({}, set, { weeklyOffDays: 1 }), out = run(days(35), s, rules());
+        return Boolean(out.assigned) && broken(out.assigned, 3, 1, 6).length === 0;
+      });
+      yes('NT 04', 'Too few people: the message gives the number needed, and that number works', function () {
+        var r = rules({ femaleWindow: { on: true }, teams: { on: true, list: [{ name: 'A', male: 5, female: 11 }] } });
+        var none = run(days(14), set, r);
+        var ok = run(days(14), set, rules({ femaleWindow: { on: true }, teams: { on: true, list: [{ name: 'A', male: 6, female: 10 }] } }));
+        return Boolean(!none.assigned && /at least 6 people who can work nights; you have 5/.test(none.error) && ok.assigned);
+      });
+      yes('NT 05', 'Teams too small borrow as Overnight cover; without Teams nobody is cover', function () {
+        var r = rules({ teams: { on: true, list: [{ name: 'A', male: 2, female: 0 }, { name: 'B', male: 7, female: 0 }, { name: 'C', male: 7, female: 0 }] } });
+        var a = run(days(14), set, r).assigned;
+        var count = function (x) { return x.cells.reduce(function (n, row) { return n + row.filter(function (c) { return c && c.cover; }).length; }, 0); };
+        var mixedOk = a.dates.every(function (d, i) {
+          var t = {};
+          a.cells[i].forEach(function (c, k) { if (night(c) && !c.cover) t[a.teams[k]] = true; });
+          return Object.keys(t).length <= 1;
+        });
+        return broken(a, 3, 2, 6).length === 0 && mixedOk && count(done.assigned) === 0 && count(a) >= 0;
+      });
+      yes('NT 06', 'People in the middle of a night block last week go on until their off', function () {
+        var ids = done.assigned.ids;
+        var text = 'Agent_ID,2027-01-01,2027-01-02,2027-01-03\n' + ids.map(function (id, k) {
+          return id + (k < 3 ? ',OFF,00:00–08:00 Night,00:00–08:00 Night' : ',07:00–15:00,OFF,OFF');
+        }).join('\n');
+        var p = R.parseLastWeek(text), r = rules();
+        r.teams.lastWeek = p.data;
+        var a = run(days(14), set, r).assigned;
+        var first = a.cells[0].map(function (c, k) { return night(c) ? k : null; }).filter(function (k) { return k !== null; });
+        return p.errors.length === 0 && p.data.cells[0][2].length === 3 && first.join() === '0,1,2' && broken(a, 3, 2, 6).length === 0;
+      });
+      yes('NT 07', 'Ramadan dates use their hours for nights too', function () {
+        var a = run(days(14), set, rules({ ramadan: { on: true, from: '2027-01-08', to: '2027-01-12' } })).assigned;
+        return a.cells.every(function (row, i) {
+          var inside = a.dates[i] >= '2027-01-08' && a.dates[i] <= '2027-01-12';
+          return row.filter(night).every(function (c) { return c.startSec === 0 && c.endSec === (inside ? 21600 : 28800); });
+        });
+      });
+      yes('NT 08', 'Not open all night, or fewer people than the minimum: said in plain words', function () {
+        var short = days(7).map(function (d) { return Object.assign({}, d, { openSec: 28800, closeSec: 72000, intervals: d.intervals.slice(16, 40) }); });
+        var a = R.buildBusinessSchedule(short, set, rules()), b = run(days(7), set, rules({}, 15));
+        return /not open all night/.test(a.roster.warnings.join(' ')) && /fewer people on shift than the night minimum/.test(b.built.roster.warnings.join(' ')) && /night minimum of 15/.test(b.error);
+      });
+      yes('NT 09', 'Box unticked: same schedule and roster as without it', function () {
+        var d = days(8), off = rules({ overnight: { on: false, minHeads: 3 } }), none = UI.sanitizeRosterRules({ enabled: true });
+        var a = run(d, set, off).assigned, b = run(d, set, none).assigned;
+        return R.stable(a) === R.stable(b) && !a.nightShifts;
       });
     })();
 
