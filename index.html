@@ -7699,7 +7699,8 @@
       }
       var out = {};
       previous.forEach(function (p) { out[p] = true; });
-      for (var L = Math.min(Lmax, runEnd(s) - s); L >= 1; L--) {
+      // With 1 off a week a longer days-in-a-row limit also allows longer blocks; tried when the usual length fails
+      for (var L = Math.min(exact && offs <= 1 ? limit : Lmax, runEnd(s) - s); L >= 1; L--) {
         var mark = log.length, group = pick(s, s + L - 1, out, need, turn);
         if (group && finish(group, s, s + L - 1, turn, {})) return true;
         undo(mark);
