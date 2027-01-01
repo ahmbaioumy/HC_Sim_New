@@ -6517,8 +6517,12 @@
     v = String(v == null ? '' : v).trim();
     if (/^off$/i.test(v)) return null;
     if (/^out of hc$/i.test(v)) return 'out';
-    var m = /^(\d{1,2}:\d{2})\s*(?:–|—|-|to|â€“)\s*(\d{1,2}:\d{2})$/.exec(v);
-    return m ? readShift(m[1], m[2]) : undefined;
+    // "Night" and "Night cover" after the times are how the app marks night shifts
+    var m = /^(\d{1,2}:\d{2})\s*(?:–|—|-|to|â€“)\s*(\d{1,2}:\d{2})(\s+night(\s+cover)?)?$/i.exec(v);
+    if (!m) return undefined;
+    var shift = readShift(m[1], m[2]);
+    if (shift && m[3]) shift.push(m[4] ? 2 : 1);
+    return shift;
   }
   /* The roster CSV the app exports: one row per person with a column per date (or one row per person and date) */
   function parseLastWeek(text) {
@@ -6565,8 +6569,10 @@
 
   /* What last week's roster gives each person on `first` (the first roster day): days worked in a row just before it
    * and the end of the last shift, in seconds from 00:00 of `first` */
-  function history(data, first, ids) {
-    var out = { people: ids.map(function () { return { run: 0, end: null, nights: 0 }; }), notes: [], matched: 0 };
+  function history(data, first, ids, nightBefore) {
+    var early = nightBefore == null ? 5 * 3600 : nightBefore;
+    var isNight = function (c) { return Boolean(c && c !== 'out' && (c.length === 3 || c[0] < early)); };
+    var out = { people: ids.map(function () { return { run: 0, end: null, nights: 0, block: 0, cover: false, late: false }; }), notes: [], matched: 0 };
     if (!data || !data.dates.length) {
       out.notes.push('Everyone is taken as off before ' + first + ' (no last week’s roster).');
       return out;
@@ -6596,9 +6602,12 @@
       for (var n = start - 1; at[dayText(n)] !== undefined; n--) { var c = row[at[dayText(n)]]; if (!c || c === 'out') break; p.run++; }
       for (n = start - 1; n >= dayNumber(before[0]); n--) {
         var x = at[dayText(n)] === undefined ? null : row[at[dayText(n)]];
-        if (x && x !== 'out') { p.end = (n - start) * DAY + x[1]; break; }
+        if (x && x !== 'out') { p.end = (n - start) * DAY + x[1]; p.late = x[1] > DAY; break; }
       }
-      before.forEach(function (d) { var c = row[at[d]]; if (c && c !== 'out' && c[0] < 5 * 3600) p.nights++; });
+      // Nights in a row right up to the first day: this person is in the middle of a night block
+      for (n = start - 1; at[dayText(n)] !== undefined && isNight(row[at[dayText(n)]]); n--) p.block++;
+      if (p.block) p.cover = row[at[dayText(start - 1)]][2] === 2;
+      before.forEach(function (d) { if (isNight(row[at[d]])) p.nights++; });
     });
     var unmatched = data.ids.filter(function (id) { return !known[' ' + id]; });
     if (unmatched.length) out.notes.push(unmatched.length + ' ID(s) in last week’s roster are not in this roster: ' + shortDates(unmatched) + '.');
@@ -6619,7 +6628,7 @@
       return { id: str(p && p.id), name: str(p && p.name, 120), gender: p && (p.gender === 'F' || p.gender === 'M') ? p.gender : 'U', team: str(p && p.team) };
     }).filter(function (p) { return p.id && p.team && !ids[' ' + p.id] && (ids[' ' + p.id] = true); });
     var w = src.teams && src.teams.lastWeek, last = null;
-    var okCell = function (c) { return c === null || c === 'out' || (Array.isArray(c) && c.length === 2 && isFinite(c[0]) && isFinite(c[1])); };
+    var okCell = function (c) { return c === null || c === 'out' || (Array.isArray(c) && (c.length === 2 || (c.length === 3 && (c[2] === 1 || c[2] === 2))) && isFinite(c[0]) && isFinite(c[1])); };
     if (w && Array.isArray(w.dates) && Array.isArray(w.ids) && Array.isArray(w.cells) && w.cells.length === w.ids.length && w.ids.length &&
         w.dates.every(function (d) { return typeof d === 'string' && readDate(d) === d; }) && w.ids.every(function (i) { return typeof i === 'string'; }) &&
         w.cells.every(function (r) { return Array.isArray(r) && r.length === w.dates.length && r.every(okCell); })) last = copy(w);
@@ -6678,6 +6687,37 @@
     }
     return list.filter(function (s) { return inWindow(rules, s, dur); });
   }
+  /* ---- Overnight ----
+   * With the box on, the night shift starts at the set time on the same date. Every other shift starts at the shift
+   * window's earliest start or later and ends by its latest end, whether or not the window box is ticked.
+   * A shift is a night shift when it starts before that earliest start. */
+  function nightInfo(rules) {
+    var o = rules.overnight;
+    if (!o || !o.on || !(o.minHeads > 0)) return null;
+    var start = toSec(o.startTime), early = toSec(rules.shiftWindow.earliestStart);
+    return { start: start, need: Math.floor(o.minHeads), early: early, ok: start < early };
+  }
+  function nightRules(rules) {
+    var n = nightInfo(rules);
+    return n && n.ok ? Object.assign({}, rules, { shiftWindow: Object.assign({}, rules.shiftWindow, { on: true }) }) : rules;
+  }
+  /* Why the night shift itself is not allowed by the start rules ('' when it is) */
+  function nightStartProblem(settings, rules, n) {
+    if (!n.ok) return 'Overnight: the night start must be earlier than the earliest normal start (' + rules.shiftWindow.earliestStart + '). No night shift is planned.';
+    var list = listedStarts(settings);
+    if (list && list.indexOf(n.start) < 0) return 'Overnight: the eligible start list does not have ' + hhmm(n.start) + '. Add it there. No night shift is planned.';
+    if (!list && rules.startStep.on && n.start % (rules.startStep.minutes * 60)) return 'Overnight: ' + hhmm(n.start) + ' is not on the start step. No night shift is planned.';
+    return '';
+  }
+  function openAllNight(day) { return day.openSec === 0 && day.closeSec >= DAY; }
+  /* Night shifts with their breaks, placed against the day's requirement */
+  function nightShifts(count, start, dur, reqCurve, settings, open, ivSec) {
+    var day = { shifts: [], reqCurve: reqCurve }, cells = [];
+    for (var i = 0; i < count; i++) cells.push({ startSec: start, endSec: start + dur, breaks: [] });
+    addBreaks(day, cells, settings, open, ivSec);
+    return cells.map(function (c) { return { startSec: c.startSec, endSec: c.endSec, spans: [{ start: c.startSec, end: c.endSec }], breaks: c.breaks }; });
+  }
+
   /* Starts a person can be given on one date: the rules above, inside the opening hours */
   function legalStarts(settings, rules, dur, openSec, closeSec) {
     var ruled = ruledStarts(settings, rules, dur), ivSec = settings.intervalSec > 0 ? settings.intervalSec : 1800;
@@ -6955,6 +6995,9 @@
   function buildBusinessSchedule(rawInputs, settings, rules) {
     var SC = root.WFM_SCHED;
     var people = hcInputs(rawInputs, settings, rules), dayInputs = people.inputs, fixedHC = people.info;
+    var night = nightInfo(rules), nightProblem = night ? nightStartProblem(settings, rules, night) : '';
+    if (nightProblem) night = null;
+    else if (night) rules = nightRules(rules);
     var eff = effectiveSettings(settings, rules);
     var ivSec = eff.intervalSec > 0 ? eff.intervalSec : 1800;
     var base = basePlan(dayInputs, eff), br = base.roster;
@@ -7027,6 +7070,17 @@
     }
     var overnight = shapes.some(function (x) { return x.night; });
     var warnings = br.warnings.filter(function (w) { return /Out of HC is larger|DAILY_POOL|exceeds operating window/.test(w); });
+    if (nightProblem) warnings.unshift(nightProblem);
+    // The night shift is part of the day's people: exactly the minimum on every day open all night
+    var shut = [], few = [];
+    var nights = days.map(function (d, i) {
+      if (!night || d.closed || d.blocked) return 0;
+      if (!openAllNight(d.ev)) { shut.push(d.date); return 0; }
+      if (d.heads < night.need) few.push(d.date + ' (' + d.heads + ')');
+      return Math.min(night.need, d.heads);
+    });
+    if (few.length) warnings.unshift('Overnight: fewer people on shift than the night minimum of ' + night.need + ' on ' + shortDates(few) + '. Lower the minimum or the Offs there.');
+    if (shut.length) warnings.unshift('Overnight: not open all night on ' + shortDates(shut) + ', so no night shift there.');
     var noStart = [], uncovered = [];
     var inputs = dayInputs.map(function (d) {
       var ov = Object.assign({}, d.override || {});
@@ -7039,12 +7093,26 @@
       var dated = overnight && isoMonday(d.date) !== null;
       var dayEff = shapes[i].eff;
       // A placeholder date keeps the app's builder on its plain single-day path
-      var m = model(d.ev, dated ? d.date : 'day', shapes[i].none ? 0 : d.heads);
+      var m = model(d.ev, dated ? d.date : 'day', shapes[i].none ? 0 : d.heads - nights[i]);
       var cap = outside[i];
+      // The night group is placed first; the other shifts are placed for the demand it leaves
+      var group = [], req = d.r.reqCurve, demand = d.r.reqDailyHC;
+      if (nights[i]) {
+        group = nightShifts(nights[i], night.start, shiftSecFor(dayEff.productiveHours), d.r.reqCurve, dayEff, d.ev.openSec, ivSec);
+        var cover = SC.coverageFromAgents(group, d.ev.intervals.length, d.ev.openSec, ivSec);
+        req = d.r.reqCurve.map(function (v, k) { return Math.max(0, v - (cover.scheduledHC[k] - cover.breakAgents[k])); });
+        m.intervals = m.intervals.map(function (iv, k) {
+          var f = d.r.reqCurve[k] > 0 ? req[k] / d.r.reqCurve[k] : 1;
+          return Object.assign({}, iv, { reqEffInbound: (iv.reqEffInbound || 0) * f, outboundErlangs: (iv.outboundErlangs || 0) * f });
+        });
+        demand = Math.max(1, demand - nights[i]);
+        if (cap !== null) cap = Math.max(0, cap - nights[i]);
+      }
       var femaleKey = cap === null ? '' : '|f' + cap + rules.femaleWindow.start + rules.femaleWindow.end;
-      return cached('day|' + shapes[i].key + '|' + stable(inputs[i]) + '|' + stable(m) + '|' + d.r.reqDailyHC + femaleKey, function () {
+      var nightKey = nights[i] ? '|n' + nights[i] + '/' + night.start : '';
+      return cached('day|' + shapes[i].key + '|' + stable(inputs[i]) + '|' + stable(m) + '|' + d.r.reqDailyHC + femaleKey + nightKey, function () {
         return best(function (f) {
-          var mm = raised(m, d.r.reqDailyHC, f);
+          var mm = raised(m, demand, f);
           if (f && mm === m) return null;
           // Only this weekday (and the night before) counts as open, so the builder has no spare week days to fill
           var open = [!dated, !dated, !dated, !dated, !dated, !dated, !dated];
@@ -7055,14 +7123,14 @@
           var one = solve([mm], Object.assign({}, dayEff, { businessDays: open }));
           if (shapes[i].quarters) {
             var legal = legalStarts(Object.assign({}, settings), rules, shiftSecFor(dayEff.productiveHours), d.ev.openSec, d.ev.closeSec);
-            quarterMoves(one.days[0].agents, d.r.reqCurve, legal, d.ev.openSec, ivSec, d.ev.openSec === 0 && d.ev.closeSec >= DAY);
+            quarterMoves(one.days[0].agents, req, legal, d.ev.openSec, ivSec, d.ev.openSec === 0 && d.ev.closeSec >= DAY);
           }
           if (cap !== null) {
             var durF = shiftSecFor(dayEff.productiveHours);
-            limitOutside(one.days[0].agents, d.r.reqCurve, legalStarts(settings, rules, durF, d.ev.openSec, d.ev.closeSec),
+            limitOutside(one.days[0].agents, req, legalStarts(settings, rules, durF, d.ev.openSec, d.ev.closeSec),
               function (s) { return femaleOk(rules, s, durF); }, cap, d.ev.openSec, ivSec, d.ev.openSec === 0 && d.ev.closeSec >= DAY);
           }
-          return { agents: one.days[0].agents, carryIn: one.days[0].carryIn || [], noStart: one.noStartDays.length > 0, uncovered: one.uncoveredHours,
+          return { agents: group.concat(one.days[0].agents), carryIn: one.days[0].carryIn || [], noStart: one.noStartDays.length > 0, uncovered: one.uncoveredHours,
             warnings: one.warnings.filter(function (w) { return w.indexOf('cannot fit') >= 0 || w.indexOf('exceeds shift') >= 0; }) };
         }, function (x) { return planScore([inputs[i]], [d.ev], [x], dayEff); });
       });
@@ -7109,7 +7177,7 @@
     if (uncovered.length) warnings.push('No allowed start time covers ' + uncovered.join(', ') + '.');
 
     var roster = {
-      business: true,
+      business: true, nightBefore: night ? night.early : null,
       signature: outDays.map(function (d) { return d.date + '=' + d.agents.map(shapeKey).join(','); }).join(';'),
       hcMode: br.hcMode, hcBlocked: br.hcBlocked, hcAmbiguousDays: br.hcAmbiguousDays, reqWeeklyHC: br.reqWeeklyHC, rosterHC: br.rosterHC,
       hcAssumed: br.hcAssumed, noStartDays: noStart, uncoveredHours: uncovered.join(', '), shiftDurSec: durSec, offDays: offs,
@@ -7284,9 +7352,12 @@
       made[d.date] = x;
     });
     var days = period.dates.map(function (date) { return saved[date] || made[date]; });
+    var night = nightInfo(rules);
+    if (night && nightStartProblem(settings, rules, night)) night = null;
+    var normalRules = night ? nightRules(rules) : rules;
     days.forEach(function (d) {
       d.dur = shiftSecFor(hoursFor(rules, d.date));
-      d.legal = d.closed ? [] : legalStarts(settings, rules, d.dur, d.openSec, d.closeSec);
+      d.legal = d.closed ? [] : legalStarts(settings, normalRules, d.dur, d.openSec, d.closeSec);
     });
     return { period: period, days: days };
   }
@@ -7301,7 +7372,7 @@
     return out;
   }
   /* Ways one kind of person (same days in HC) can spend one week: which days are worked */
-  function weekPatterns(person, w, days, offs, can) {
+  function weekPatterns(person, w, days, offs, can, fix) {
     var inDays = [], closed = 0, open = [];
     for (var i = 0; i < 7; i++) {
       var d = w * 7 + i;
@@ -7311,9 +7382,18 @@
       }
     }
     var need = Math.max(Math.min(offs, inDays.length), closed) - closed;
-    return { key: inDays.join('') + '/' + open.join(''), list: combos(open, need).map(function (off) {
+    var list = combos(open, need).map(function (off) {
       return open.filter(function (i) { return off.indexOf(i) < 0; });
-    }) };
+    });
+    // Nights (1) must be worked and the offs around them (-1) must stay off
+    if (fix) list = list.filter(function (work) {
+      for (var i = 0; i < 7; i++) {
+        var f = fix[w * 7 + i];
+        if (f && (work.indexOf(i) >= 0) !== (f === 1)) return false;
+      }
+      return true;
+    });
+    return { key: inDays.join('') + '/' + open.join(''), list: list };
   }
   /* Run length after a week that starts with `run` worked days behind it; -1 when the limit is broken */
   function runAfter(run, work, limit) {
@@ -7333,10 +7413,10 @@
     var kinds = {}, kindOf = [];
     for (var p = 0; p < people; p++) {
       var me = crew[p];
-      var key = days.map(function (d, i) { return p < d.net ? (me.can[i] ? 2 : 1) : 0; }).join('');
+      var key = days.map(function (d, i) { return p < d.net ? (me.can[i] ? 2 : 1) : 0; }).join('') + (me.fix ? '/' + me.fix.join('') : '');
       if (!kinds[key]) {
         var k = { weeks: [], viable: [] };
-        for (var w = 0; w < weeks; w++) k.weeks.push(weekPatterns(p, w, days, offs, me.can));
+        for (var w = 0; w < weeks; w++) k.weeks.push(weekPatterns(p, w, days, offs, me.can, me.fix));
         // viable[w][run]: from here the rest of the period can still be worked inside the rules
         k.viable[weeks] = [];
         for (var s = 0; s < states; s++) k.viable[weeks][s] = true;
@@ -7358,7 +7438,8 @@
       var groups = {}, order = [];
       for (p = 0; p < people; p++) {
         var kind = kindOf[p], wp = kind.weeks[wk];
-        var gk = wp.key + '|' + (crew[p].female ? 'F' : 'M') + run[p] + '|' + kind.viable[wk + 1].map(function (v) { return v ? 1 : 0; }).join('');
+        var gk = wp.key + '|' + (crew[p].female ? 'F' : 'M') + run[p] + '|' + kind.viable[wk + 1].map(function (v) { return v ? 1 : 0; }).join('') +
+          (crew[p].fix ? '|' + wp.list.map(function (x) { return x.join(''); }).join() : '');
         if (!groups[gk]) {
           var pats = [];
           wp.list.forEach(function (list) {
@@ -7481,9 +7562,243 @@
     return work;
   }
 
+  /* ---- Night rotation ----
+   * Decided before the other off days. The night dates are cut into blocks, one group of exactly the minimum each.
+   * A group is off the day before its first night and the day after its last; the next group takes over on that date.
+   * A person is taken only when a legal set of off days for the whole period still exists for them.
+   * The search is deterministic: fair choices first; if they run into a dead end, a second search that keeps the
+   * people with the latest off weekday free (an off day can only move earlier with 1 off and 6 days in a row). */
+  function nightPlan(o) {
+    var days = o.days, crew = o.crew, T = days.length, P = crew.length, offs = o.offs, limit = o.limit, need = o.need;
+    var Lmax = Math.max(1, Math.min(limit, 7 - offs));
+    var isNight = days.map(function (d) { return d.nights > 0; });
+    var fix = [], cover = [], nights = [], lastOff = [], patterns = {};
+    for (var p = 0; p < P; p++) {
+      fix.push(new Int8Array(T)); cover.push(new Uint8Array(T)); nights.push(crew[p].pastNights || 0);
+      // Latest weekday the first off can fall on
+      lastOff.push(-7 + Math.max(0, Math.min(6, limit - crew[p].run)));
+    }
+    var basis = crew.map(function (c, p) { return days.map(function (d, i) { return p < d.net ? (c.can[i] ? 2 : 1) : 0; }).join(''); });
+    function fits(p) {
+      var states = [Math.min(crew[p].run, limit)];
+      for (var w = 0; w * 7 < T; w++) {
+        var key = w + ':' + basis[p].substr(w * 7, 7);
+        var list = patterns[key] || (patterns[key] = weekPatterns(p, w, days, offs, crew[p].can).list);
+        var next = [], seen = {};
+        for (var j = 0; j < list.length; j++) {
+          var work = list[j], ok = true;
+          for (var i = 0; i < 7 && ok; i++) {
+            var f = fix[p][w * 7 + i];
+            if (f && (work.indexOf(i) >= 0) !== (f === 1)) ok = false;
+          }
+          if (!ok) continue;
+          for (var s = 0; s < states.length; s++) {
+            var end = runAfter(states[s], work, limit);
+            if (end >= 0 && !seen[end]) { seen[end] = true; next.push(end); }
+          }
+        }
+        if (!next.length) return false;
+        states = next;
+      }
+      return true;
+    }
+    // Teams in rotation order: most people who can work nights first
+    var teamList = [], teamAt = {};
+    if (o.teams) {
+      var count = {};
+      o.teams.forEach(function (t, p) { if (crew[p].night) count[t] = (count[t] || 0) + 1; });
+      teamList = Object.keys(count).sort(function (a, b) { return count[b] - count[a] || (a < b ? -1 : 1); });
+      teamList.forEach(function (t, i) { teamAt[t] = i; });
+    }
+    var log = [];
+    function set(p, d, v) {
+      // A day outside HC or a closed day is off anyway, so it is not counted as one of the person's offs
+      if (d < 0 || d >= T || fix[p][d] === v || (v === -1 && (p >= days[d].net || days[d].closed))) return;
+      log.push([p, d, fix[p][d]]);
+      fix[p][d] = v;
+    }
+    function undo(mark) { while (log.length > mark) { var x = log.pop(); fix[x[0]][x[1]] = x[2]; } }
+    function place(p, s, e) {
+      set(p, s - 1, -1);
+      for (var d = s; d <= e; d++) set(p, d, 1);
+      set(p, e + 1, -1);
+    }
+    function can(p, s, e) {
+      var c = crew[p];
+      if (!c.night) return false;
+      for (var d = s; d <= e; d++) if (p >= days[d].net || fix[p][d] || !c.can[d]) return false;
+      if (s > 0 && fix[p][s - 1] === 1) return false;
+      if (e + 1 < T && fix[p][e + 1] === 1) return false;
+      if (s === 0 && (c.run > 0 || c.block)) return false;
+      // Last week's shift ran past midnight: a normal day must come first
+      if (c.late && s <= offs + 1) return false;
+      return true;
+    }
+    var deepest = 0, nodes, cap, exact, failed;
+    /* `take` people for nights s..e from those not in `out`, placed one at a time. null when there are not enough. */
+    function pick(s, e, out, take, turn) {
+      var lead = teamList.length ? turn % teamList.length : 0;
+      var ranked = [];
+      for (var p = 0; p < P; p++) {
+        if (out[p] || !can(p, s, e)) continue;
+        var team = o.teams ? teamAt[o.teams[p]] : 0;
+        var other = team === lead ? 0 : 1, far = (team - lead + teamList.length) % (teamList.length || 1) || 0;
+        var day = ((lastOff[p] % 7) + 7) % 7;
+        ranked.push({ p: p, k: exact ? [day, -lastOff[p], other, nights[p], far] : [other, nights[p], far, day, 0] });
+      }
+      ranked.sort(function (a, b) {
+        for (var i = 0; i < 5; i++) if (a.k[i] !== b.k[i]) return a.k[i] - b.k[i];
+        return a.p - b.p;
+      });
+      var got = [];
+      for (var j = 0; j < ranked.length && got.length < take; j++) {
+        var mark = log.length, who = ranked[j].p;
+        place(who, s, e);
+        if (fits(who)) got.push(who); else undo(mark);
+      }
+      return got.length === take ? got : null;
+    }
+    function runEnd(s) { var e = s; while (e < T && isNight[e]) e++; return e; }
+    var blocks = [];
+    function finish(group, s, e, turn, forced) {
+      var saved = group.map(function (p) { return lastOff[p]; });
+      group.forEach(function (p) {
+        for (var d = s; d <= e; d++) nights[p]++;
+        if (e + 1 < T && fix[p][e + 1] === -1) lastOff[p] = e + 1;
+      });
+      blocks.push({ s: s, e: e, group: group, turn: turn, forced: forced });
+      if (step(e + 1, group, turn + 1)) return true;
+      blocks.pop();
+      group.forEach(function (p, i) { nights[p] -= e - s + 1; lastOff[p] = saved[i]; });
+      return false;
+    }
+    function step(s, previous, turn) {
+      if (s >= T) return true;
+      if (!isNight[s]) return step(s + 1, [], turn);
+      if (++nodes > cap) return false;
+      if (s > deepest) deepest = s;
+      var key = null;
+      if (exact) {
+        key = s + ':' + previous.slice().sort().join() + ':' + lastOff.join() + ':' + turn % (teamList.length || 1);
+        if (failed[key]) return false;
+      }
+      var out = {};
+      previous.forEach(function (p) { out[p] = true; });
+      for (var L = Math.min(Lmax, runEnd(s) - s); L >= 1; L--) {
+        var mark = log.length, group = pick(s, s + L - 1, out, need, turn);
+        if (group && finish(group, s, s + L - 1, turn, {})) return true;
+        undo(mark);
+        if (nodes > cap) break;
+      }
+      if (key) failed[key] = true;
+      return false;
+    }
+    /* The first night. People in the middle of a block last week go on until their off. */
+    function start() {
+      var mid = [];
+      for (var p = 0; p < P; p++) if (crew[p].block) mid.push(p);
+      if (mid.length && isNight[0]) {
+        var core = mid.filter(function (p) { return !crew[p].coverBefore; }), lead = null;
+        if (o.teams) {
+          var votes = {};
+          core.forEach(function (p) { votes[o.teams[p]] = (votes[o.teams[p]] || 0) + 1; });
+          lead = Object.keys(votes).sort(function (a, b) { return votes[b] - votes[a] || (a < b ? -1 : 1); })[0];
+          core = core.filter(function (p) { return o.teams[p] === lead; });
+        }
+        var longest = core.reduce(function (n, p) { return Math.max(n, crew[p].block); }, 0);
+        for (var L = Math.min(Lmax - longest, runEnd(0)); L >= 1 && core.length && core.length <= need; L--) {
+          var mark = log.length, group = [], e = L - 1;
+          var goOn = function (p) {
+            var c = crew[p];
+            if (group.length >= need || !c.night || c.block + L > Lmax) return false;
+            for (var d = 0; d <= e; d++) if (p >= days[d].net || !c.can[d]) return false;
+            var m = log.length;
+            for (d = 0; d <= e; d++) set(p, d, 1);
+            set(p, e + 1, -1);
+            if (!fits(p)) { undo(m); return false; }
+            group.push(p);
+            return true;
+          };
+          if (!core.every(goOn)) { undo(mark); continue; }
+          mid.forEach(function (p) { if (core.indexOf(p) < 0) goOn(p); });
+          // Anyone from last week who does not go on is off on the first day
+          var rest = {}, ok = true;
+          mid.forEach(function (p) { if (group.indexOf(p) < 0) { set(p, 0, -1); rest[p] = true; ok = ok && fits(p); } });
+          var extra = [];
+          if (ok && group.length < need) {
+            // Extra people to reach the minimum start on day 1, marked as cover
+            var free = [];
+            for (p = 0; p < P; p++) if (!crew[p].block && crew[p].night && crew[p].run === 0 && !(crew[p].late)) free.push(p);
+            free.sort(function (a, b) { return nights[a] - nights[b] || a - b; });
+            for (var j = 0; j < free.length && group.length + extra.length < need; j++) {
+              var q = free[j], m2 = log.length, fine = true;
+              for (var d2 = 0; d2 <= e; d2++) if (q >= days[d2].net || !crew[q].can[d2]) fine = false;
+              if (!fine) continue;
+              for (d2 = 0; d2 <= e; d2++) set(q, d2, 1);
+              set(q, e + 1, -1);
+              if (fits(q)) extra.push(q); else undo(m2);
+            }
+          }
+          if (ok && group.length + extra.length === need) {
+            var forced = {};
+            group.forEach(function (p) { if (crew[p].coverBefore || (o.teams && o.teams[p] !== lead)) forced[p] = true; else forced[p] = false; });
+            extra.forEach(function (p) { forced[p] = true; });
+            if (finish(group.concat(extra), 0, e, 0, forced)) return true;
+          }
+          undo(mark);
+        }
+      }
+      var top = log.length;
+      if (!mid.every(function (p) { if (days[0].net > p) set(p, 0, -1); return fits(p); })) { undo(top); return false; }
+      if (step(0, [], 0)) return true;
+      undo(top);
+      return false;
+    }
+    var done = false;
+    for (var attempt = 0; attempt < 2 && !done; attempt++) {
+      exact = attempt === 1; nodes = 0; cap = exact ? 20000 : 600; failed = {}; blocks = []; log = [];
+      done = start();
+    }
+    if (!done) return { failedAt: deepest, capped: nodes > cap };
+    // "Overnight cover": everyone in a block who is not from its leading team
+    blocks.forEach(function (b) {
+      var lead = null;
+      if (o.teams) {
+        var votes = {};
+        b.group.forEach(function (p) { if (!b.forced[p]) votes[o.teams[p]] = (votes[o.teams[p]] || 0) + 1; });
+        var turnTeam = teamList[b.turn % teamList.length];
+        lead = votes[turnTeam] ? turnTeam : Object.keys(votes).sort(function (a, c) { return votes[c] - votes[a] || (a < c ? -1 : 1); })[0];
+      }
+      b.group.forEach(function (p) {
+        if (b.forced[p] === true || (o.teams && o.teams[p] !== lead)) for (var d = b.s; d <= b.e; d++) cover[p][d] = 1;
+      });
+    });
+    return { fix: fix, cover: cover };
+  }
+
+  /* The fewest people able to work nights with which the rotation can be done at all, everyone free at the start */
+  function nightMinimum(days, need, offs, limit) {
+    var run = function (n, size) {
+      var all = days.map(function (d) { return { net: n, nights: d.nights ? size : 0, closed: d.closed }; });
+      var crew = [];
+      for (var p = 0; p < n; p++) crew.push({ night: true, run: 0, block: 0, can: days.map(function (d) { return !d.closed; }) });
+      return Boolean(nightPlan({ days: all, crew: crew, offs: offs, limit: limit, need: size }).fix);
+    };
+    // Groups first (one person each), then the exact head count inside the last group
+    var g = 1;
+    while (g <= 16 && !run(g, 1)) g++;
+    if (g > 16) return null;
+    var lo = (g - 1) * need + 1, hi = g * need;
+    while (lo < hi) {
+      var mid = Math.floor((lo + hi) / 2);
+      if (run(mid, need)) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  }
+
   /* ---- 2. Start times ---- */
-  function startTimes(days, work, rules, settings, targets, universe, limit, effort, progress, crew) {
-    var kinds = work.map(function (x, who) { return days.map(function (d) { return who < d.net ? 1 : 0; }).join(''); });
+  function startTimes(days, work, rules, settings, targets, universe, limit, effort, progress, crew, nightStart) {
+    var kinds = work.map(function (x, who) { return days.map(function (d) { return who < d.net ? 1 : 0; }).join('') + (crew[who].fix ? crew[who].fix.join('') : ''); });
     var mixed = crew.some(function (c) { return c.female; });
     var U = universe, n = U.length, people = work.length, weeks = days.length / 7;
     var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
@@ -7504,14 +7819,31 @@
     }
     var chosen = work.map(function () { var x = new Int16Array(days.length); x.fill(-1); return x; });
     var count = days.map(function () { return new Int32Array(n); });
-    var list = work.map(function (w) {
+    // Night shifts are already decided: one start, never changed and not part of the counts below
+    var nightDay = function (p, d) { return Boolean(crew[p].fix && crew[p].fix[d] === 1); };
+    var nightAt = U.indexOf(nightStart);
+    chosen.forEach(function (row, p) { for (var d = 0; d < days.length; d++) if (nightDay(p, d)) row[d] = nightAt; });
+    var list = work.map(function (w, p) {
       var out = [];
       for (var k = 0; k < weeks; k++) {
         var x = [];
-        for (var i = 0; i < 7; i++) if (w[k * 7 + i]) x.push(k * 7 + i);
+        for (var i = 0; i < 7; i++) if (w[k * 7 + i] && !nightDay(p, k * 7 + i)) x.push(k * 7 + i);
         out.push(x);
       }
       return out;
+    });
+    /* The last normal shift before the off day(s) that lead into nights ends by 00:00 */
+    var ownLegal = work.map(function (w, p) {
+      var base = crew[p].female ? legalF : legalM;
+      if (!crew[p].fix) return base;
+      var own = base.slice();
+      for (var s = 0; s < days.length; s++) {
+        if (!nightDay(p, s) || (s > 0 && nightDay(p, s - 1))) continue;
+        var x = s - 1;
+        while (x >= 0 && !w[x]) x--;
+        if (x >= 0 && !nightDay(p, x)) own[x] = own[x].map(function (ok, j) { return ok && U[j] + days[x].dur <= DAY ? 1 : 0; });
+      }
+      return own;
     });
 
     /* Latest start allowed on each day of a week for anchor `a`, so that the following week (first start no later than
@@ -7533,8 +7865,8 @@
     var anchors = gap === null ? [0] : U.map(function (x, i) { return i; });
     var viable = {};
     function firstLatest(p) {
-      var key = (crew[p].female ? 'F' : 'M') + work[p].join('');
-      var legal = crew[p].female ? legalF : legalM;
+      var key = (crew[p].female ? 'F' : 'M') + work[p].join('') + (crew[p].fix ? '/' + crew[p].fix.join('') : '');
+      var legal = ownLegal[p];
       if (viable[key]) return viable[key];
       var out = [], next = Infinity, lim = [];
       out[weeks] = Infinity;
@@ -7558,8 +7890,8 @@
       if (!len) return true;
       var mine = chosen[p], d, j, s;
       for (j = 0; j < len; j++) if (mine[D[j]] >= 0) { count[D[j]][mine[D[j]]]--; }
-      var lo = crew[p].lo, prevStart = null, female = crew[p].female, legal = female ? legalF : legalM;
-      for (d = w * 7 - 1; d >= 0; d--) if (work[p][d]) { lo = d * DAY + U[mine[d]] + days[d].dur + rest; prevStart = U[mine[d]]; break; }
+      var lo = crew[p].lo, prevStart = null, female = crew[p].female, legal = ownLegal[p];
+      for (d = w * 7 - 1; d >= 0; d--) if (work[p][d]) { lo = d * DAY + U[mine[d]] + days[d].dur + rest; prevStart = nightDay(p, d) ? null : U[mine[d]]; break; }
       var next = Infinity;
       if (built) {
         for (d = w * 7 + 7; d < days.length; d++) if (work[p][d]) { next = d * DAY + U[mine[d]]; break; }
@@ -7653,7 +7985,7 @@
     function lift(who, wk) { list[who][wk].forEach(function (d) { if (chosen[who][d] >= 0) { count[d][chosen[who][d]]--; chosen[who][d] = -1; } }); }
     function setWeek(who, wk, row) {
       var x = [];
-      for (var i = 0; i < 7; i++) { var d = wk * 7 + i; work[who][d] = row[i]; if (row[i]) x.push(d); }
+      for (var i = 0; i < 7; i++) { var d = wk * 7 + i; work[who][d] = row[i]; if (row[i] && !nightDay(who, d)) x.push(d); }
       list[who][wk] = x;
     }
     function weekRow(who, wk) { return Array.prototype.slice.call(work[who], wk * 7, wk * 7 + 7); }
@@ -7666,7 +7998,7 @@
       var rows = [weekRow(x, wk), weekRow(y, wk)], old = [chosen[x].slice(), chosen[y].slice()];
       lift(x, wk); lift(y, wk);
       if (trade) { setWeek(x, wk, rows[1]); setWeek(y, wk, rows[0]); }
-      var ok = !trade || (runsOk(x) && runsOk(y));
+      var ok = !trade || (!crew[x].fix && !crew[y].fix && runsOk(x) && runsOk(y));
       ok = ok && solveWeek(x, wk, true) && solveWeek(y, wk, true);
       budget -= 2;
       var now = ok ? distance() : Infinity;
@@ -7783,7 +8115,9 @@
     var list = rosterPeople(rules, people);
     var femaleOn = rules.femaleWindow.on;
     days.forEach(function (d) { d.legalF = femaleOn ? d.legal.filter(function (s) { return femaleOk(rules, s, d.dur); }) : d.legal; });
-    var past = history(rules.teams.lastWeek, p.period.dates[0], list.map(function (x) { return x.id; }));
+    var night = nightInfo(rules);
+    if (night && nightStartProblem(settings, rules, night)) night = null;
+    var past = history(rules.teams.lastWeek, p.period.dates[0], list.map(function (x) { return x.id; }), night ? night.early : null);
     var rest = Math.max(0, Number(settings.minRestHours) || 0) * 3600;
     var crew = list.map(function (x, k) {
       var me = { female: femaleOn && x.gender === 'F', run: Math.min(past.people[k].run, limit), lo: past.people[k].end === null ? -Infinity : past.people[k].end + rest };
@@ -7807,6 +8141,47 @@
         }
       }
     }
+    // Night rotation: fixed nights and the offs around them, before any other off day is chosen
+    var plan = null, nightNotes = [];
+    if (night) {
+      var open = days.filter(function (d) { return !d.closed && openAllNight(d); });
+      if (!open.length) nightNotes.push('Overnight: the centre is not open all night, so there are no night shifts.');
+      days.forEach(function (d) { d.nights = !d.closed && openAllNight(d) ? d.shifts.filter(function (a) { return a.startSec < night.early; }).length : 0; });
+      var thin = days.filter(function (d) { return !d.closed && openAllNight(d) && d.nights < night.need; });
+      if (thin.length) return { error: 'Overnight: ' + thin[0].date + ' has only ' + thin[0].heads + ' people on shift' + (thin.length > 1 ? ' (and ' + (thin.length - 1) + ' more day(s) are short)' : '') +
+        ', fewer than the night minimum of ' + night.need + '. Lower the minimum or the Offs there, then save again.' };
+      if (open.length) {
+        if (rest > DAY) return { error: 'Overnight needs a minimum rest of 24 hours or less.' };
+        var early = days.filter(function (d) { return !d.closed && !d.legal.some(function (s) { return s + d.dur <= DAY; }); });
+        if (early.length) return { error: 'Overnight: on ' + early[0].date + ' no normal shift ends by 00:00, so nobody could move to nights. Add an earlier start.' };
+        progress(0.05, 'Planning nights');
+        crew.forEach(function (c, k) {
+          var h = past.people[k];
+          c.night = !c.female || days.every(function (d) { return !d.nights || femaleOk(rules, night.start, d.dur); });
+          c.block = h.block; c.coverBefore = h.cover; c.late = h.late && h.run === 0; c.pastNights = h.nights;
+          c.run = Math.min(h.run, limit);
+        });
+        plan = nightPlan({ days: days, crew: crew, offs: offs, limit: limit, need: night.need,
+          teams: rules.teams.on && list.some(function (x) { return x.team; }) ? list.map(function (x) { return x.team; }) : null });
+        if (!plan.fix) {
+          var able = crew.filter(function (c, k) { return c.night && days.some(function (d) { return d.nights && k < d.net; }); }).length;
+          var least = nightMinimum(days, night.need, offs, limit);
+          var how = ' (night minimum ' + night.need + ', ' + offs + ' off(s) a week, at most ' + limit + ' days in a row, ' + (days.length / 7) + ' week(s))';
+          if (least === null) return { error: 'Nights cannot be kept for this period' + how + ', however many people there are. Change the offs or days in a row.' };
+          if (able < least) return { error: 'You need at least ' + least + ' people who can work nights; you have ' + able + '.' + how +
+            (crew.some(function (c) { return c.female && !c.night; }) ? ' Women are not counted: the female hours do not allow nights.' : '') + ' Add people, lower the minimum or shorten the period.' };
+          return { error: 'Nights cannot be filled from ' + days[plan.failedAt].date + how + '. ' + able + ' people can work nights (' + least +
+            ' would do if all were free), but too few are free then: check last week’s roster, HC, closed days and the offs.' };
+        }
+        crew.forEach(function (c, k) { if (plan.fix[k].some(function (v) { return v !== 0; })) c.fix = plan.fix[k]; });
+        var going = past.people.filter(function (h) { return h.block; }).length;
+        if (!rules.teams.lastWeek) nightNotes.push('Nights: everyone is taken as off before the first night.');
+        else if (going) {
+          var on = crew.filter(function (c, k) { return past.people[k].block && c.fix && c.fix[0] === 1; }).length;
+          nightNotes.push('Nights: ' + going + ' people were on nights at the end of last week; ' + on + ' go on until their off.');
+        }
+      }
+    }
     var mixed = crew.some(function (c) { return c.female; });
     var needMen = days.map(function (d) {
       if (!mixed || !d.legalF.length) return 0;
@@ -7814,6 +8189,7 @@
     });
     var seen = {};
     days.forEach(function (d) { d.legal.forEach(function (s) { seen[s] = true; }); });
+    if (plan) seen[night.start] = true;
     var universe = Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
     // Off days are chosen before start times, so small rosters try several equally good off patterns and keep the best
     var size = people * (days.length / 7) * universe.length;
@@ -7829,9 +8205,16 @@
       }
       var t1 = days.map(function (d, i) {
         var heads = w1.reduce(function (n, w) { return n + w[i]; }, 0);
-        return d.legal.length ? dayTargets(d, heads, universe, ivSec, d.openSec) : universe.map(function () { return 0; });
+        if (!d.legal.length) return universe.map(function () { return 0; });
+        if (!plan || !d.nights) return dayTargets(d, heads, universe, ivSec, d.openSec);
+        // The normal shifts only, against the demand the night group leaves
+        var group = d.shifts.filter(function (a) { return a.startSec < night.early; });
+        var cover = root.WFM_SCHED.coverageFromAgents(group, d.reqCurve.length, d.openSec, ivSec);
+        return dayTargets(Object.assign({}, d, { shifts: d.shifts.filter(function (a) { return a.startSec >= night.early; }),
+          reqCurve: d.reqCurve.map(function (v, k) { return Math.max(0, v - (cover.scheduledHC[k] - cover.breakAgents[k])); }) }),
+          heads - crew.filter(function (c) { return c.fix && c.fix[i] === 1; }).length, universe, ivSec, d.openSec);
       });
-      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, 1e8 / tries, report1, crew);
+      var c1 = startTimes(days, w1, rules, settings, t1, universe, limit, 1e8 / tries, report1, crew, night ? night.start : null);
       if (c1.stuck !== undefined) return { error: 'These rules cannot all be kept: shift hours plus rest hours leave no legal start for ' + list[c1.stuck].id +
         '. Change the rest hours, shift hours, weekly gap' + (crew[c1.stuck].female ? ', female hours' : '') + ' or start times.' };
       var score = 0;
@@ -7852,7 +8235,11 @@
       for (var k = 0; k < people; k++) {
         if (k >= d.net) row.push('out');
         else if (!work[k][i]) row.push(null);
-        else row.push({ startSec: universe[chosen[k][i]], endSec: universe[chosen[k][i]] + d.dur, breaks: [] });
+        else {
+          var cell = { startSec: universe[chosen[k][i]], endSec: universe[chosen[k][i]] + d.dur, breaks: [] };
+          if (plan && crew[k].fix && crew[k].fix[i] === 1) { cell.night = true; if (plan.cover[k][i]) cell.cover = true; }
+          row.push(cell);
+        }
       }
       addBreaks(d, row, settings, d.openSec, ivSec);
       return row;
@@ -7880,7 +8267,7 @@
       teams: list.some(function (x) { return x.team; }) && rules.teams.on ? list.map(function (x) { return x.team; }) : null,
       genders: rules.teams.on || femaleOn ? list.map(function (x) { return x.gender; }) : null,
       females: list.filter(function (x) { return x.gender === 'F'; }).length, femaleRule: femaleOn,
-      historyNotes: past.notes, lastNights: past.people.map(function (x) { return x.nights; }),
+      historyNotes: past.notes.concat(nightNotes), nightShifts: Boolean(plan), lastNights: past.people.map(function (x) { return x.nights; }),
       cells: cells, report: report
     } };
   }
