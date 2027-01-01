@@ -11152,7 +11152,7 @@
       bad ? null : el('button', { type: 'button', class: 'btn btn-sm btn-primary', id: 'people-use', onclick: usePeopleFile }, ['Use this file']),
       el('button', { type: 'button', class: 'btn btn-sm', id: 'people-cancel', onclick: function () { STATE.pendingPeople = null; renderSettings(); } }, [bad ? 'Close' : 'Cancel'])
     ]));
-    return el('div', { class: 'notice' + (bad ? ' notice-err' : ''), id: 'people-preview', role: bad ? 'alert' : 'status' }, body);
+    return el('div', { class: 'notice' + (bad ? ' notice-err' : ''), id: 'people-preview', role: bad ? 'alert' : 'status' }, [el('div', { style: 'flex:1;min-width:0' }, body)]);
   }
   function uploadButtons(kind, label, extra) {
     var on = STATE.rosterRules.enabled, spec = PEOPLE_FILES[kind];
@@ -12275,7 +12275,8 @@
       ]),
       outOfHcNotice(curEval.days),
       hcInfo ? el('div', { class: 'notice' + (hcInfo.fileHC !== null && hcInfo.total > hcInfo.fileHC ? ' notice-warn' : ''), id: 'hc-used' },
-        R.hcText(hcInfo).map(function (t) { return el('div', { text: t }); }).concat([el('div', { class: 'muted', text: 'To lower HC or Out of HC, change the highest days (Copy all copies every box of a day).' })])) : null,
+        [el('div', { style: 'flex:1;min-width:0' }, R.hcText(hcInfo).map(function (t) { return el('div', { text: t }); })
+          .concat([el('div', { class: 'muted', text: 'To lower HC or Out of HC, change the highest days (Copy all copies every box of a day).' })]))]) : null,
       STATE.rosterRules.enabled && !biz ? el('div', { class: 'notice notice-warn', id: 'business-blocked', text: R.blockedReason(STATE.dayInputs, STATE.settings) }) : null,
       biz && biz.roster.warnings.length ? el('div', { class: 'notice notice-warn', text: biz.roster.warnings.slice(0, 3).join(' · ') }) : null,
       biz ? buildBusinessBar(isBlockedP) : null,
