@@ -6576,7 +6576,7 @@
   function history(data, first, ids, nightBefore) {
     var early = nightBefore == null ? 5 * 3600 : nightBefore;
     var isNight = function (c) { return Boolean(c && c !== 'out' && (c.length === 3 || c[0] < early)); };
-    var out = { people: ids.map(function () { return { run: 0, end: null, nights: 0, block: 0, cover: false, late: false }; }), notes: [], matched: 0 };
+    var out = { people: ids.map(function () { return { run: 0, end: null, nights: 0, block: 0, cover: false, late: false, start: null }; }), notes: [], matched: 0 };
     if (!data || !data.dates.length) {
       out.notes.push('Everyone is taken as off before ' + first + ' (no last week’s roster).');
       return out;
@@ -6610,7 +6610,7 @@
       }
       // Nights in a row right up to the first day: this person is in the middle of a night block
       for (n = start - 1; at[dayText(n)] !== undefined && isNight(row[at[dayText(n)]]); n--) p.block++;
-      if (p.block) p.cover = row[at[dayText(start - 1)]][2] === 2;
+      if (p.block) { p.cover = row[at[dayText(start - 1)]][2] === 2; p.start = row[at[dayText(start - 1)]][0]; }
       before.forEach(function (d) { if (isNight(row[at[d]])) p.nights++; });
     });
     var unmatched = data.ids.filter(function (id) { return !known[' ' + id]; });
@@ -7649,7 +7649,7 @@
       if (c.late && s < 2) return false;
       return true;
     }
-    var deepest = 0, nodes, cap, exact, failed;
+    var deepest = 0, nodes, cap, exact, failed, stuck = null;
     /* `take` people for nights s..e from those not in `out`, placed one at a time. null when there are not enough. */
     function pick(s, e, out, take, turn) {
       var lead = teamList.length ? turn % teamList.length : 0;
@@ -7725,7 +7725,8 @@
           var mark = log.length, group = [], e = L - 1;
           var goOn = function (p) {
             var c = crew[p];
-            if (group.length >= need || !c.night || c.block + L > Lmax) return false;
+            // The start stays the same until the next off: a new night start means they stop
+            if (group.length >= need || !c.night || c.sameStart === false || c.block + L > Lmax) return false;
             for (var d = 0; d <= e; d++) if (p >= days[d].net || !c.can[d]) return false;
             var m = log.length;
             for (d = 0; d <= e; d++) set(p, d, 1);
@@ -7764,7 +7765,7 @@
         }
       }
       var top = log.length;
-      if (!mid.every(function (p) { if (days[0].net > p) set(p, 0, -1); return fits(p); })) { undo(top); return false; }
+      if (!mid.every(function (p) { if (days[0].net > p) set(p, 0, -1); if (fits(p)) return true; stuck = p; return false; })) { undo(top); return false; }
       if (step(0, [], 0)) return true;
       undo(top);
       return false;
@@ -7774,7 +7775,7 @@
       exact = attempt === 1; nodes = 0; cap = exact ? 20000 : 600; failed = {}; blocks = []; log = [];
       done = start();
     }
-    if (!done) return { failedAt: deepest, capped: nodes > cap };
+    if (!done) return { failedAt: deepest, capped: nodes > cap, stuck: stuck };
     // "Overnight cover": everyone in a block who is not from its leading team
     blocks.forEach(function (b) {
       var lead = null;
@@ -8174,7 +8175,7 @@
         crew.forEach(function (c, k) {
           var h = past.people[k];
           c.night = !c.female || days.every(function (d) { return !d.nights || femaleOk(rules, night.start, d.dur); });
-          c.block = h.block; c.coverBefore = h.cover; c.late = h.late; c.pastNights = h.nights;
+          c.block = h.block; c.coverBefore = h.cover; c.sameStart = h.start === night.start; c.late = h.late; c.pastNights = h.nights;
           c.run = Math.min(h.run, limit);
         });
         plan = nightPlan({ days: days, crew: crew, offs: offs, limit: limit, need: night.need,
@@ -8188,6 +8189,8 @@
             (crew.some(function (c) { return c.female && !c.night; }) ? ' Women are not counted: the female hours do not allow nights.' : '') + ' Add people, lower the minimum or shorten the period.' };
           var free = crew.filter(function (c, k) { return c.night && !c.run && !c.block && !c.late && k < days[0].net; }).length;
           var before = past.people.filter(function (h) { return h.block; }).length;
+          if (plan.stuck !== null) return { error: 'Nights cannot be kept: ' + list[plan.stuck].id + ' was on nights at the end of last week and cannot go on, but a day off on ' + days[0].date +
+            ' would break the offs or days in a row of that week. Check last week’s roster, closed days and the offs.' };
           if (!plan.failedAt && days[0].nights && free < night.need) return { error: 'Nights cannot start on ' + days[0].date + ': only ' + free + ' people who can work nights were off the day before (last week’s roster), and ' +
             night.need + ' are needed.' + (before ? ' Last week’s night group (' + before + ' people) cannot go on as one group.' : '') };
           return { error: 'Nights cannot be filled from ' + days[plan.failedAt].date + how + '. ' + able + ' people can work nights (' + least +
