@@ -433,6 +433,10 @@
     }
     .check-row { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
     .check-row input[type="checkbox"] { accent-color: var(--brand); width: 14px; height: 14px; }
+    #roster-rules-panel input[type="checkbox"] { accent-color: var(--brand); }
+    td.night-cell, .night-key { background: rgba(86, 130, 220, 0.30); color: #DCE8FF; }
+    .night-key { display: inline-block; padding: 0 8px; border-radius: 3px; }
+    .cover-tag { display: inline-block; margin-left: 5px; padding: 0 4px; border: 1px solid var(--warn); border-radius: 3px; color: var(--warn); font-size: 9px; }
 
     /* KPI Strip (flat grid, hairline divided, no card soup) */
     .kpi-grid {
@@ -9916,18 +9920,22 @@
     if (r.warnings.length) root.appendChild(el('div', { class: 'notice notice-warn', text: r.warnings.slice(0, 3).join(' · ') }));
     var blocked = Boolean(r.hcBlocked);
     var days = STATE.business.days.map(function (d, i) { return [d.date, d.net, live ? r.days[i].offCount : d.off, r.days[i].agents.length, r.days[i].reqDailyHC]; });
-    var shifts = R.shiftList(r).map(function (x) { return [x.date, fmtShiftTime(x.startSec), fmtShiftTime(x.endSec), x.people]; });
+    var isNight = function (sec) { return r.nightBefore != null && sec < r.nightBefore; };
+    var nightCol = r.nightBefore == null ? [] : ['Night'];
+    if (nightCol.length) days = days.map(function (row, i) { return row.concat([r.days[i].agents.filter(function (x) { return isNight(x.startSec); }).length]); });
+    var nightRow = {};
+    var shifts = R.shiftList(r).map(function (x, i) { if (isNight(x.startSec)) nightRow[i] = true; return [x.date, fmtShiftTime(x.startSec), fmtShiftTime(x.endSec), x.people]; });
     var table = function (title, id, name, heads, exportHeads, rows, size) {
       return el('div', { class: 'panel' }, [
         el('div', { class: 'panel-head' }, [el('h2', { class: 'panel-title', text: title })]),
         buildPagedTable({ id: id, headers: heads.map(function (h, i) { return { label: h, cls: i && typeof (rows[0] || [])[i] === 'number' ? 'right' : '' }; }),
           exportHeaders: exportHeads, exportRows: rows, exportName: name, sheetName: title, defaultSize: size,
           exportDisabled: blocked, exportDisabledReason: 'Exports blocked while DAILY_POOL HC ambiguity is unresolved.',
-          rowNodes: rows.map(function (row) { return el('tr', null, row.map(function (c) { return el('td', { class: 'num' + (typeof c === 'number' ? ' right' : ''), text: String(c) }); })); }) })
+          rowNodes: rows.map(function (row, n) { return el('tr', null, row.map(function (c) { return el('td', { class: 'num' + (typeof c === 'number' ? ' right' : '') + (id === 'business-shifts' && nightRow[n] ? ' night-cell' : ''), text: String(c) }); })); }) })
       ]);
     };
-    root.appendChild(table('People per day', 'business-days', 'queuelab-business-days', ['Date', 'Net HC', 'Off', 'On shift', 'Needed'],
-      ['Date', 'Net_HC', 'Off', 'On_Shift', 'Needed'], days, 10));
+    root.appendChild(table('People per day', 'business-days', 'queuelab-business-days', ['Date', 'Net HC', 'Off', 'On shift', 'Needed'].concat(nightCol),
+      ['Date', 'Net_HC', 'Off', 'On_Shift', 'Needed'].concat(nightCol), days, 10));
     root.appendChild(table('Shifts per day', 'business-shifts', 'queuelab-shift-list', ['Date', 'Start', 'End', 'People'],
       ['Date', 'Start', 'End', 'People'], shifts, 25));
   }
@@ -9945,6 +9953,10 @@
     if (a.genders) extra.push({ label: 'M/F', head: 'Gender', get: function (k) { return a.genders[k] === 'F' ? 'F' : 'M'; } });
     if (a.teams) people.sort(function (x, y) { var s = a.teams[x.k], t = a.teams[y.k]; return s < t ? -1 : s > t ? 1 : x.id < y.id ? -1 : 1; });
     var cellText = function (c) { return c === 'out' ? 'Out of HC' : c ? DT.fmtSecToHHMM(c.startSec) + '–' + DT.fmtSecToHHMM(c.endSec) : 'OFF'; };
+    // The CSV also carries the night and cover marks, so it can be loaded again as last week's roster
+    var fileText = function (c) { return cellText(c) + (c && c.night ? (c.cover ? ' Night cover' : ' Night') : ''); };
+    var nightsOf = function (k) { return a.cells.reduce(function (n, row) { return n + (row[k] && row[k].night ? 1 : 0); }, 0); };
+    if (a.nightShifts) extra.push({ label: 'Nights', head: 'Nights', get: nightsOf });
     var offs = function (k) { return a.cells.reduce(function (n, row) { return n + (row[k] === null ? 1 : 0); }, 0); };
     var worked = function (k) { return a.cells.reduce(function (n, row) { return n + (row[k] && row[k] !== 'out' ? 1 : 0); }, 0); };
     var rosterRow = function (p) {
@@ -9952,9 +9964,10 @@
         [el('td', { class: 'num right', text: worked(p.k) + 'W / ' + offs(p.k) + 'O' })]);
       a.dates.forEach(function (date, i) {
         var c = a.cells[i][p.k];
-        var td = el('td', { class: 'num' + (c && c !== 'out' ? '' : ' muted center'), text: cellText(c), style: avg[date] ? 'opacity:.45' : '' });
+        var td = el('td', { class: 'num' + (c && c !== 'out' ? (c.night ? ' night-cell' : '') : ' muted center'), text: cellText(c), style: avg[date] ? 'opacity:.45' : '' });
+        if (c && c.cover) td.appendChild(el('span', { class: 'cover-tag', title: 'Overnight cover', text: 'cover' }));
         if (c && c !== 'out') {
-          attachTip(td, p.id + ' · ' + date + (avg[date] ? ' (Average)' : '') + ' · Breaks: ' + (c.breaks.map(function (b) {
+          attachTip(td, p.id + ' · ' + date + (avg[date] ? ' (Average)' : '') + (c.night ? (c.cover ? ' · Night, Overnight cover' : ' · Night') : '') + ' · Breaks: ' + (c.breaks.map(function (b) {
             return DT.fmtSecToHHMM(b.start) + '(' + Math.round((b.end - b.start) / 60) + 'm)';
           }).join(', ') || 'None'));
         }
@@ -9973,16 +9986,32 @@
         el('h2', { class: 'panel-title', text: 'Roster (' + a.ids.length + ' people)' + (stale ? ' — needs assigning again' : '') }),
         el('p', { class: 'panel-sub', id: 'roster-notes', text: notes.join(' ') })
       ])]),
+      a.nightShifts ? el('div', { class: 'row muted', id: 'night-legend', style: 'gap:10px;flex-wrap:wrap;margin:0 0 6px' }, [
+        el('span', { class: 'night-key', text: 'Night shift' }), el('span', null, [el('span', { class: 'cover-tag', text: 'cover' }), ' Overnight cover: from another team, or added to reach the minimum'])]) : null,
       lateShort ? el('div', { class: 'notice notice-warn', id: 'late-short', text: lateShort + ' shift(s) outside female hours could not be filled by men with the current rules. Those people start at another time instead.' }) : null,
       buildPagedTable({
         id: 'assigned-roster',
         headers: [{ label: 'Agent ID' }].concat(extra.map(function (x) { return { label: x.label }; }), [{ label: 'Work / Off', cls: 'right' }]).concat(a.dates.map(function (d) { return { label: d.slice(5) + (avg[d] ? ' Average' : '') }; })),
         rows: people, row: rosterRow,
         exportHeaders: ['Agent_ID'].concat(extra.map(function (x) { return x.head; }), ['Work_Days', 'Off_Days']).concat(a.dates.map(function (d) { return d + (avg[d] ? ' Average' : ''); })),
-        exportRows: function () { return people.map(function (p) { return [p.id].concat(extra.map(function (x) { return x.get(p.k); }), [worked(p.k), offs(p.k)]).concat(a.cells.map(function (row) { return cellText(row[p.k]); })); }); },
+        exportRows: function () { return people.map(function (p) { return [p.id].concat(extra.map(function (x) { return x.get(p.k); }), [worked(p.k), offs(p.k)]).concat(a.cells.map(function (row) { return fileText(row[p.k]); })); }); },
         exportName: 'queuelab-assigned-roster', sheetName: 'Roster', defaultSize: 25
       })
     ]));
+
+    if (a.nightShifts) {
+      var perNight = a.dates.map(function (d, i) {
+        var on = a.cells[i].filter(function (c) { return c && c.night; });
+        return [d + (avg[d] ? ' Average' : ''), on.length, on.filter(function (c) { return c.cover; }).length];
+      });
+      var nightHeads = ['Date', 'On nights', 'Of which cover'];
+      root.appendChild(el('div', { class: 'panel', id: 'nights-panel', style: stale ? 'opacity:.6' : '' }, [
+        el('div', { class: 'panel-head' }, [el('h2', { class: 'panel-title', text: 'Nights per date' })]),
+        buildPagedTable({ id: 'night-counts', headers: nightHeads.map(function (h, i) { return { label: h, cls: i ? 'right' : '' }; }), rows: perNight,
+          row: function (r) { return el('tr', null, r.map(function (c, i) { return el('td', { class: 'num' + (i ? ' right' : ''), text: String(c) }); })); },
+          exportHeaders: nightHeads, exportRows: perNight, exportName: 'queuelab-nights-per-date', sheetName: 'Nights', defaultSize: 10 })
+      ]));
+    }
 
     var was = STATE.schedSim.approved && STATE.schedSim.approved.key === a.key ? STATE.schedSim.approved.days : null;
     var now = STATE.schedSim.roster && STATE.schedSim.roster.key === a.key ? STATE.schedSim.roster.days : null;
@@ -11631,6 +11660,16 @@
     ]);
   }
 
+  function nightEndText(rules) {
+    var at = /^(\d\d):(\d\d)$/.exec(rules.overnight.startTime);
+    var end = function (hours) { return fmtShiftTime(+at[1] * 3600 + +at[2] * 60 + R.shiftSecFor(hours)); };
+    return 'Ends ' + end(rules.productiveHours.hours) + (rules.ramadan.on ? ' (' + end(rules.ramadan.hours) + ' in Ramadan)' : '');
+  }
+  function nightHelp(rules) {
+    return 'Exactly this many people on the night shift every day that is open all night. Other shifts start from ' + rules.shiftWindow.earliestStart +
+      ' and end by ' + rules.shiftWindow.latestEnd + ' (shift window times).';
+  }
+
   /* The rule boxes: each unticked box leaves things as they are today */
   function buildRuleBoxes() {
     var on = STATE.rosterRules.enabled, rules = STATE.rosterRules, set = STATE.settings;
@@ -11684,12 +11723,16 @@
         word('Earliest start'), field('femaleWindow', 'start', time, 'Female working hours changed'),
         word('Latest end'), field('femaleWindow', 'end', time, 'Female working hours changed')]),
       on && rules.femaleWindow.on ? el('div', { class: 'muted', id: 'female-count', style: 'margin:-6px 0 10px', text: femaleSummary() }) : null,
+      box('overnight', 'Overnight', nightHelp(rules), [
+        word('Start'), field('overnight', 'startTime', time, 'Night start changed'),
+        word('Minimum people'), field('overnight', 'minHeads', Object.assign({ min: 1, max: 500, step: 1 }, num), 'Night minimum changed', readNumber),
+        el('span', { class: 'muted', id: 'night-end', text: nightEndText(rules) })]),
       box('teams', 'Teams', 'Everyone belongs to a team. HC: blank means the team total; more HC than listed adds men to the smallest team; more listed than HC raises HC. Shifts are not yet grouped by team.', []),
       rules.teams.on || rules.femaleWindow.on ? buildTeamEditor() : null,
       buildPeopleFiles(),
       none ? el('div', { class: 'notice notice-warn', id: 'no-legal-start', text: 'No start time is allowed. Check the shift window, shift hours and start list.' }) : null,
       on ? el('div', { class: 'muted', id: 'kept-rules', style: 'margin-bottom:10px', text: 'Always kept when assigning: ' + set.minRestHours + ' h rest, at most ' + set.maxConsecutiveDays +
-        ' days in a row, ' + set.weeklyOffDays + ' offs a week, eligible start list ' + (list ? 'on (' + set.eligibleStarts.join(', ') + ')' : 'off') + '. Change these in the settings below.' }) : null
+        ' days in a row, ' + set.weeklyOffDays + ' offs a week, eligible start list ' + (list ? 'on (' + set.eligibleStarts.join(', ') + ')' : 'off') + '. Change these in the settings above.' }) : null
     ]);
   }
 
@@ -12029,6 +12072,23 @@
   function outOfHcTip(days) {
     var lines = outOfHcLines(days);
     return lines.length ? 'Uses Net HC = HC − Out of HC. ' + lines.slice(0, 7).join(' · ') + (lines.length > 7 ? ' · and ' + (lines.length - 7) + ' more days' : '') : '';
+  }
+  /* With Teams or a names file, HC and Out of HC are one number: a change on any day goes to every day */
+  function setEveryDay(key, value, hcInfo, input, shown) {
+    var what = key === 'hc' ? 'HC' : 'Out of HC';
+    if (key === 'hc' && value != null && value < hcInfo.total) {
+      input.value = String(shown);
+      renderPlanner();
+      showNotice('HC not changed: it cannot be below the ' + hcInfo.total + ' people in the ' + (hcInfo.source === 'names' ? 'names file' : 'team list') + '. Remove people there first.', 'warn');
+      return;
+    }
+    STATE.dayInputs.forEach(function (d) {
+      var ov = Object.assign({}, d.override);
+      if (value == null) delete ov[key]; else ov[key] = Math.floor(value);
+      d.override = ov;
+    });
+    queueRecompute(true, what + ' changed on every day');
+    showNotice(value == null ? what + ' cleared on every day.' : what + ' is now ' + Math.floor(value) + ' on every day.', 'ok');
   }
   function outOfHcNotice(days) {
     var over = days.filter(function (d) { return d.outExceedsHC; }).map(function (d) { return d.date; });
@@ -12524,7 +12584,7 @@
               // A cleared box removes the override; unreadable text restores the previous value
               if (e.target.validity && e.target.validity.badInput) { e.target.value = String(shown); return; }
               if (old == null) return;
-              delete ov[key];
+              if (!(hcInfo && (key === 'hc' || key === 'outHc'))) delete ov[key];
             } else {
               var num = readNumber(e.target);
               if (num === null) { e.target.value = String(shown); return; }
@@ -12543,8 +12603,10 @@
                 showNotice('"' + key + '" clamped to ' + num + (scale === 100 ? '%' : '') + ' (allowed range: ' + effMin + '–' + hi + (scale === 100 ? '%' : '') + ').', 'warn');
               }
               if (num === shown) return;
+              if (hcInfo && (key === 'hc' || key === 'outHc')) { setEveryDay(key, num, hcInfo, e.target, shown); return; }
               ov[key] = scale ? num / scale : num;
             }
+            if (hcInfo && (key === 'hc' || key === 'outHc')) { setEveryDay(key, null, hcInfo, e.target, shown); return; }
             queueRecompute(key === 'hc' || key === 'offCount' || key === 'outHc', 'Daily Planner updated (' + inp.date + ' ' + key + ')');
           }
         });
@@ -12663,7 +12725,7 @@
       outOfHcNotice(curEval.days),
       hcInfo ? el('div', { class: 'notice' + (hcInfo.fileHC !== null && hcInfo.total > hcInfo.fileHC ? ' notice-warn' : ''), id: 'hc-used' },
         [el('div', { style: 'flex:1;min-width:0' }, R.hcText(hcInfo).map(function (t) { return el('div', { text: t }); })
-          .concat([el('div', { class: 'muted', text: 'To lower HC or Out of HC, change the highest days (Copy all copies every box of a day).' })]))]) : null,
+          .concat([el('div', { class: 'muted', text: 'Changing HC or Out of HC on any day changes every day.' })]))]) : null,
       STATE.rosterRules.enabled && !biz ? el('div', { class: 'notice notice-warn', id: 'business-blocked', text: R.blockedReason(STATE.dayInputs, STATE.settings) }) : null,
       biz && biz.roster.warnings.length ? el('div', { class: 'notice notice-warn', text: biz.roster.warnings.slice(0, 3).join(' · ') }) : null,
       biz ? buildBusinessBar(isBlockedP) : null,
