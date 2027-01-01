@@ -8164,7 +8164,8 @@
       var thin = days.filter(function (d) { return !d.closed && openAllNight(d) && d.nights < night.need; });
       if (thin.length) return { error: 'Overnight: ' + thin[0].date + ' has only ' + thin[0].heads + ' people on shift' + (thin.length > 1 ? ' (and ' + (thin.length - 1) + ' more day(s) are short)' : '') +
         ', fewer than the night minimum of ' + night.need + '. Lower the minimum or the Offs there, then save again.' };
-      if (open.length) {
+      // People who were on nights last week stop or go on properly even if this period has no night to fill
+      if (open.length || past.people.some(function (h) { return h.block; })) {
         if (rest > DAY) return { error: 'Overnight needs a minimum rest of 24 hours or less.' };
         var early = days.filter(function (d) { return !d.closed && !d.legal.some(function (s) { return s + d.dur <= DAY; }); });
         if (early.length) return { error: 'Overnight: on ' + early[0].date + ' no normal shift ends by 00:00, so nobody could move to nights. Add an earlier start.' };
@@ -8172,7 +8173,7 @@
         crew.forEach(function (c, k) {
           var h = past.people[k];
           c.night = !c.female || days.every(function (d) { return !d.nights || femaleOk(rules, night.start, d.dur); });
-          c.block = h.block; c.coverBefore = h.cover; c.late = h.late && h.run === 0; c.pastNights = h.nights;
+          c.block = h.block; c.coverBefore = h.cover; c.late = h.late; c.pastNights = h.nights;
           c.run = Math.min(h.run, limit);
         });
         plan = nightPlan({ days: days, crew: crew, offs: offs, limit: limit, need: night.need,
@@ -8184,6 +8185,10 @@
           if (least === null) return { error: 'Nights cannot be kept for this period' + how + ', however many people there are. Change the offs or days in a row.' };
           if (able < least) return { error: 'You need at least ' + least + ' people who can work nights; you have ' + able + '.' + how +
             (crew.some(function (c) { return c.female && !c.night; }) ? ' Women are not counted: the female hours do not allow nights.' : '') + ' Add people, lower the minimum or shorten the period.' };
+          var free = crew.filter(function (c, k) { return c.night && !c.run && !c.block && k < days[0].net; }).length;
+          var before = past.people.filter(function (h) { return h.block; }).length;
+          if (!plan.failedAt && days[0].nights && free < night.need) return { error: 'Nights cannot start on ' + days[0].date + ': only ' + free + ' people who can work nights were off the day before (last week’s roster), and ' +
+            night.need + ' are needed.' + (before ? ' Last week’s night group (' + before + ' people) cannot go on as one group.' : '') };
           return { error: 'Nights cannot be filled from ' + days[plan.failedAt].date + how + '. ' + able + ' people can work nights (' + least +
             ' would do if all were free), but too few are free then: check last week’s roster, HC, closed days and the offs.' };
         }
@@ -8357,7 +8362,7 @@
     hoursFor: hoursFor, legalStarts: legalStarts, ruledStarts: ruledStarts, shiftSecFor: shiftSecFor, fullPeriod: fullPeriod,
     hcInputs: hcInputs, hcText: hcText, rosterPeople: rosterPeople, peopleSource: peopleSource, femaleOk: femaleOk, readCsv: readCsv,
     parseTeams: parseTeams, parseNames: parseNames, parseLastWeek: parseLastWeek, history: history, cleanPeople: cleanPeople,
-    assignInput: assignInput, assignRoster: assignRoster, assignedRoster: assignedRoster, readAssigned: readAssigned
+    assignInput: assignInput, assignRoster: assignRoster, assignedRoster: assignedRoster, readAssigned: readAssigned, nightMinimum: nightMinimum
   };
 })(typeof self !== 'undefined' ? self : window);
 </script>
