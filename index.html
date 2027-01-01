@@ -9414,7 +9414,7 @@
     var input = R.assignInput(STATE.dayInputs, STATE.settings, STATE.rosterRules, STATE.business, STATE.evalRes.days);
     runJob('ASSIGN', { input: input }, function (res) {
       if (inputRev !== rev) { showNotice('Inputs changed while assigning, so nothing was replaced. Assign again.', 'warn'); return; }
-      if (res.error) { showNotice(res.error, 'err'); return; }
+      if (res.error) { renderActiveView(); showNotice(res.error, 'err'); return; }
       res.assigned.key = key;
       STATE.assigned = res.assigned;
       STATE.schedSim.roster = null;
@@ -9422,6 +9422,7 @@
       renderActiveView();
       showNotice(res.assigned.ids.length + ' people assigned. Run the simulation to test the roster.', 'ok');
     });
+    if (STATE.activeWorker) renderActiveView(); // the question, if any, is answered
   }
   /* Why Save is refused right now ('' when it is not) */
   function unbalancedText() {
