@@ -7178,6 +7178,16 @@
       };
     });
     if (breakProblem) warnings.push('Some breaks do not fit inside the shift. Check the break settings.');
+    // Hours the night group works are covered, although no normal shift may start there
+    if (night) {
+      var last = night.start + durSec;
+      uncovered = uncovered.filter(function (text) {
+        return String(text).split(',').some(function (part) {
+          var m = /(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})/.exec(part);
+          return !m || toSec(m[1]) < night.start || (toSec(m[2]) === null ? DAY : toSec(m[2])) > last;
+        });
+      });
+    }
     if (uncovered.length) warnings.push('No allowed start time covers ' + uncovered.join(', ') + '.');
 
     var roster = {
