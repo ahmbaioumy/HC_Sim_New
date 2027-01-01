@@ -7403,7 +7403,7 @@
     if (fix) list = list.filter(function (work) {
       for (var i = 0; i < 7; i++) {
         var f = fix[w * 7 + i];
-        if (f && (work.indexOf(i) >= 0) !== (f === 1)) return false;
+        if (f && (work.indexOf(i) >= 0) !== (f > 0)) return false;
       }
       return true;
     });
@@ -7603,7 +7603,7 @@
           var work = list[j], ok = true;
           for (var i = 0; i < 7 && ok; i++) {
             var f = fix[p][w * 7 + i];
-            if (f && (work.indexOf(i) >= 0) !== (f === 1)) ok = false;
+            if (f && (work.indexOf(i) >= 0) !== (f > 0)) ok = false;
           }
           if (!ok) continue;
           for (var s = 0; s < states.length; s++) {
@@ -7636,6 +7636,8 @@
       set(p, s - 1, -1);
       for (var d = s; d <= e; d++) set(p, d, 1);
       set(p, e + 1, -1);
+      // Last week's shift ran past midnight: a normal day comes first, so that the shift before the off ends by 00:00
+      if (crew[p].late && s >= 2 && s <= offs + 1 && !fix[p][s - 2]) set(p, s - 2, 2);
     }
     function can(p, s, e) {
       var c = crew[p];
@@ -7644,8 +7646,7 @@
       if (s > 0 && fix[p][s - 1] === 1) return false;
       if (e + 1 < T && fix[p][e + 1] === 1) return false;
       if (s === 0 && (c.run > 0 || c.block)) return false;
-      // Last week's shift ran past midnight: a normal day must come first
-      if (c.late && s <= offs + 1) return false;
+      if (c.late && s < 2) return false;
       return true;
     }
     var deepest = 0, nodes, cap, exact, failed;
@@ -8185,7 +8186,7 @@
           if (least === null) return { error: 'Nights cannot be kept for this period' + how + ', however many people there are. Change the offs or days in a row.' };
           if (able < least) return { error: 'You need at least ' + least + ' people who can work nights; you have ' + able + '.' + how +
             (crew.some(function (c) { return c.female && !c.night; }) ? ' Women are not counted: the female hours do not allow nights.' : '') + ' Add people, lower the minimum or shorten the period.' };
-          var free = crew.filter(function (c, k) { return c.night && !c.run && !c.block && k < days[0].net; }).length;
+          var free = crew.filter(function (c, k) { return c.night && !c.run && !c.block && !c.late && k < days[0].net; }).length;
           var before = past.people.filter(function (h) { return h.block; }).length;
           if (!plan.failedAt && days[0].nights && free < night.need) return { error: 'Nights cannot start on ' + days[0].date + ': only ' + free + ' people who can work nights were off the day before (last week’s roster), and ' +
             night.need + ' are needed.' + (before ? ' Last week’s night group (' + before + ' people) cannot go on as one group.' : '') };
